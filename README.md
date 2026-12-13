@@ -8,7 +8,8 @@ at the same time and puts the answers side by side.
 *The screenshots on this page show made-up example data.*
 
 It searches knowledge articles and solutions, product documentation, errata, CVEs, Jira, Bugzilla, Confluence and
-the upstream projects behind Satellite (Foreman, Katello, Pulp, Candlepin). It also gives you a link that runs the
+the upstream projects behind Satellite (Foreman, Katello, Pulp, Candlepin), and asks the Customer Portal for its own
+suggestions. It also gives you a link that runs the
 same search over your cases in Lightning.
 
 - **One file, nothing to install.** Python 3.8 or newer, standard library only.
@@ -44,7 +45,7 @@ tab.
 
 | Key | Sites it is used for | Without it | Where you create it |
 |---|---|---|---|
-| Red Hat offline token | knowledge articles, documentation, errata, CVEs | public results | https://access.redhat.com/management/api |
+| Red Hat offline token | knowledge articles, Red Hat's suggestions, documentation, errata, CVEs | public results | https://access.redhat.com/management/api |
 | Atlassian e-mail address and API token (both) | Jira, Confluence | Jira: public issues. Confluence: nothing | https://id.atlassian.com/manage-profile/security/api-tokens |
 | Bugzilla API key | Bugzilla | public bugs | https://bugzilla.redhat.com, Preferences, API Keys |
 | GitHub token (no scopes needed) | upstream search of Pulp and Candlepin | 10 searches a minute instead of 30 | https://github.com/settings/tokens |
@@ -66,7 +67,7 @@ flowchart LR
     A[Your paste or words] --> B[Pick the line that carries the error]
     B --> C[Clean it: dates, host names, addresses and ids out]
     C --> D[Build the search: the message, then its distinctive words]
-    D --> E1[Customer Portal: articles, docs, errata, CVEs]
+    D --> E1[Customer Portal: articles, suggestions, docs, errata, CVEs]
     D --> E2[Jira and Confluence]
     D --> E3[Bugzilla]
     D --> E4[Upstream: Redmine and GitHub]
@@ -84,9 +85,10 @@ flowchart LR
 2. **Clean it.** Dates, the host name of a syslog prefix, host names, addresses, UUIDs, process numbers and package
    versions are taken out. The page shows what was actually searched.
 3. **Build the search.** A long line is searched by the message of its exception first. If a site finds nothing,
-   its distinctive words are tried once. Short names are read as the words the sites use (CV as content view, AK as
+   its distinctive words are tried once. For knowledge articles a message of several clauses is searched whole and
+   by its last clause, and the two answers are merged. Short names are read as the words the sites use (CV as content view, AK as
    activation key; the table `ABBR` in `rhfind.py`).
-4. **Ask every site at once.** One search is one to three requests per site. Nothing is downloaded in
+4. **Ask every site at once.** One search is one to four requests per site. Nothing is downloaded in
    bulk. Answers are remembered for ten minutes while rhfind runs.
 5. **Show one page.** Each site's results keep that site's order. Jira and Bugzilla have no useful order of their
    own, so their first page is ordered by how much of the search each result holds.
@@ -96,6 +98,9 @@ flowchart LR
 ![A whole results page](docs/images/results-full.png)
 
 - **Searched for** shows the words the sites were asked for, your release, and two Google links for the same words.
+- **Search a part** offers the clauses of the line as buttons; press one to search only that part.
+- **Suggested by Red Hat** is the Customer Portal's own matcher: given your text, the product and the release, it
+  returns the solutions, articles, guides and errata it would suggest, in its own order.
 - **Found** says what each site returned, and in grey the sites with nothing, the ones that need your sign-in and
   the ones not searched. Click one to go to it.
 - **Best matches** lists the closest result from each site. A bug or erratum that the article names is marked

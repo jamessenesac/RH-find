@@ -2,7 +2,7 @@
 """rhfind: one search box over the Red Hat sites.
 
 It searches them at the same time and shows the answers on one page:
-knowledge articles and solutions, product documentation, errata, CVEs, Jira, Confluence, Bugzilla and the upstream
+knowledge articles and solutions, Red Hat's own suggestions, product documentation, errata, CVEs, Jira, Confluence, Bugzilla and the upstream
 projects behind Satellite (Foreman, Katello, Pulp, Candlepin), and it gives you a link that runs the same search over
 your cases in Lightning. Give it the release you work on (or paste text that names it) and each fix, erratum and guide
 page says whether it is for that release.
@@ -18,8 +18,8 @@ How it treats your access and your data:
 - Without keys every source gives its public results. With your own keys (the Keys page) a source gives what your
   account may see. Keys are kept in one file that only you can read (~/.config/rhfind/keys.json); each key is sent
   only to the system it belongs to, and the page never shows a saved key again.
-- One search means one to three requests per source (a second try with other words when the first finds
-  nothing). Nothing is downloaded in bulk, and no search text is written to disk.
+- One search means one to four requests per source (a second try with other words when the first finds
+  nothing; a long message is searched whole and by its last part). Nothing is downloaded in bulk, and no search text is written to disk.
 - The star on a result saves it to your own list (the Saved page): the link, its title, and a note and tags if you
   add them. The list is one file next to your keys (~/.config/rhfind/saved.json), readable only by you. You can
   export it and import it on another machine.
@@ -32,11 +32,13 @@ from itertools import zip_longest
 import argparse, base64, colorsys, hmac, json, os, re, secrets, sys, threading, time, urllib.error, urllib.parse, urllib.request, webbrowser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-VERSION = "1.5"
+VERSION = "1.6"
 UA = "rhfind/%s (a personal search helper; a few requests per search and source)" % VERSION
 CONF = os.environ.get("RHFIND_CONFIG") or os.path.join(os.path.expanduser("~"), ".config", "rhfind", "keys.json")
 HYDRA = "https://access.redhat.com/hydra/rest/search/kcs"           # the Customer Portal's own search, public results
 API = "https://api.access.redhat.com/support/search/kcs"            # the same search signed in (subscriber content)
+SUGGEST = "https://access.redhat.com/hydra/rest/search/recommendations"   # the portal's matcher: text, product and version in, ranked documents out
+SUGGEST_API = "https://api.access.redhat.com/support/search/recommendations"
 SSO = "https://sso.redhat.com/auth/realms/redhat-external/protocol/openid-connect/token"
 CVE = "https://access.redhat.com/hydra/rest/securitydata/cve/%s.json"
 JIRA = "https://redhat.atlassian.net"
@@ -265,6 +267,16 @@ def key_line(raw):
     return hits[0], True
 
 
+def parts_of(line):
+    """The clauses of a cleaned line, each worth searching alone: split at ': ', ' - ', brackets and an opening ' ('."""
+    out = []
+    for p in re.split(r":\s+|\s-\s|\s\(|\)\s*$|\[|\]|;\s", line):
+        p = " ".join(p.split()).strip(" .,:;'\"")
+        if len(p.split()) >= 2 and len(p) >= 8 and p.lower() != line.lower() and p.lower() not in [x.lower() for x in out]:
+            out.append(p)
+    return out[:6] if len(out) >= 2 else []
+
+
 def error_lines(raw, picked):
     """The other lines of a paste that read like errors, each once, for the page to offer as searches of their own."""
     out, seen = [], {plain(clean(picked)).lower()}
@@ -387,7 +399,7 @@ def expand(words):
     return out, said
 
 
-def message(q):
+def message(q, cut=True):
     """The error message as written: the message of an exception when there is one, without the exception class put
     after it in brackets, an ERF code or a [Class]: prefix."""
     m = re.match(r"\s*raise\s+[\w.:]+(?:\.new)?\((.*)\)\s*$", q)              # a line of code: the message it raises
@@ -397,7 +409,7 @@ def message(q):
     tail = r"\s*\((?:(?:\w+::)+\w+|\w*(?:Error|Exception|Failure))\)\s*\.?$"
     t = q if re.search(tail, q) else (exc_message(q) or q)
     t = re.sub(tail, "", t)
-    if not exc_message(q):                               # "...: error: the message" -> the message
+    if cut and not exc_message(q):                       # "...: error: the message" -> the message
         m = list(re.finditer(r"\b(?:error|ERROR|Error|failed|FAILED)\s*:\s+", t))
         if m and len(t[m[-1].end():].split()) >= 3:
             t = t[m[-1].end():]
@@ -436,7 +448,7 @@ def spec_of(text, exact=False):
     return {"text": text, "phrases": [p for p in phrases if p], "words": words, "minus": minus, "id": False, "said": said, "typed": plain(rest).split()}
 
 
-def forms(q, exact):
+def forms(q, exact, cut=True):
     """The searches to try, in order. An ID or a short text is searched as it is. A long pasted line is too specific to
     match anything whole, so its core goes first and its distinctive words are the next try. Short names that were
     read as their long form are tried as typed when the long form finds nothing."""
@@ -446,7 +458,7 @@ def forms(q, exact):
     if exact or (not pasted and (len(plain(q).split()) <= 8 or ('"' in q and len(plain(q).split()) <= 12))):
         base = [dict(spec_of(q, exact), why="typed")]
     else:
-        raw, d = message(q), distinctive(q, 8)
+        raw, d = message(q, cut), distinctive(q, 8)
         m = " ".join(plain(raw).split())
         if len(m.split()) > 14:                              # too long to match whole: its core
             raw = m = core(q)
@@ -502,10 +514,11 @@ def together(*calls):
 _inflight, _flight_lock = {}, threading.Lock()
 
 
-def laddered(name, fn, uses_product=True):
+def laddered(name, fn, uses_product=True, whole=False):
     """Run one source: the first form of the text; if that finds nothing, the second; if a product filter leaves
     nothing, once more without it. Answers are remembered for ten minutes, so going back does not ask the site again,
-    and a question already being asked is waited for, not asked twice."""
+    and a question already being asked is waited for, not asked twice. With whole, a message that the "error: ..." rule
+    would cut to its last part is searched both ways, whole and cut, and the two answers are merged."""
     def run(q, product, exact, opts):
         key = (name, q, product, exact, opts["sort"], opts["page"], (opts.get("ver") or {}).get("text"))
         hit = _cache.get(key)
@@ -530,7 +543,33 @@ def laddered(name, fn, uses_product=True):
                 ev.set()
 
     def ask(q, product, exact, opts, key):
-        f = forms(q, exact)
+        a, w = forms(q, exact), forms(q, exact, False)
+        if not whole or exact or a[0]["why"] != "message" or shown(a[0]) == shown(w[0]):
+            return ladder(q, product, exact, opts, key, True)
+        rw, rc = together(lambda: ladder(q, product, exact, opts, key + ("whole",), False), lambda: ladder(q, product, exact, opts, key + ("cut",), True))
+        if "error" in rw or not rw.get("items"):
+            r = rc
+        elif "error" in rc or not rc.get("items"):
+            r = rw
+        else:                                                # the whole message first, then its last part, turn by turn
+            before = set()
+            for p in range(opts["page"]):
+                prev = _cache.get(key[:5] + (p,) + key[6:])
+                before |= {x.get("url") for x in (prev[1].get("items") or [])} if prev else set()
+            mine, seen = [], set(before)
+            for pair in zip_longest(rw["items"], rc["items"]):
+                for x in pair:
+                    if x and x.get("url") not in seen:
+                        seen.add(x.get("url")); mine.append(x)
+            r = dict(rw, items=mine[:max(len(rw["items"]), len(rc["items"]))], has_more=rw.get("has_more") or rc.get("has_more"), total=max(rw.get("total") or 0, rc.get("total") or 0),
+                     words=rw.get("words", []) + [x for x in rc.get("words", []) if x not in rw.get("words", [])], products=rw.get("products") or rc.get("products") or [],
+                     note=" ".join(x for i, x in enumerate([rw.get("note", ""), rc.get("note", "")]) if x and x not in [rw.get("note", ""), rc.get("note", "")][:i]),
+                     how="%s  (the whole message, and its last part: %s)" % (shown(w[0]), shown(a[0])))
+        _cache[key] = (time.time(), dict(r))
+        return r
+
+    def ladder(q, product, exact, opts, key, cut):
+        f = forms(q, exact, cut)
         both = len(f) > 1 and f[0]["why"] == "message" and f[1]["why"] == "generic"
         if both:                                             # the message as written and without its names: both at once, interleaved
             r, r2 = together(lambda: fn(f[0], product, opts), lambda: fn(f[1], product, opts))
@@ -780,8 +819,9 @@ def doc_key(title):
     return re.sub(r"\s\d+(?:\.\d+)*\b", "", re.sub(r"^(?:chapter|appendix)?\s*[\dA-Z]{0,3}(?:\.\d+)*\.\s+", "", title, flags=re.I)).lower()
 
 
-def portal(s, kinds, product, opts, label, raw=None):
-    """The Customer Portal search for some document kinds: Solution/Article, Documentation, Errata, Cve."""
+def portal(s, kinds, product, opts, label, raw=None, body=None):
+    """The Customer Portal search for some document kinds: Solution/Article, Documentation, Errata, Cve. With body, the
+    portal's matcher is asked instead (one POST: summary, description, product, version) and its documents are read the same way."""
     query = raw or (("id:%s" % s["text"]) if s["id"] and re.fullmatch(r"\d{5,9}", s["text"]) and "Solution" in kinds else q_portal(s))
     dedupe, v = "Documentation" in kinds, opts.get("ver")
     rows = ROWS * (3 if dedupe and v else 2 if dedupe else 1)       # a guide's page comes back once per version: ask for more
@@ -799,13 +839,14 @@ def portal(s, kinds, product, opts, label, raw=None):
     def fetch(ps):
         nonlocal note, signed, tok
         code, raw = 0, b""
+        data, jh = (json.dumps(body).encode(), {"Content-Type": "application/json"}) if body else (None, {})
         if tok:
-            code, raw = http(API + "?" + urllib.parse.urlencode(ps), {"Authorization": "Bearer " + tok})
+            code, raw = http(SUGGEST_API if body else API + "?" + urllib.parse.urlencode(ps), dict(jh, Authorization="Bearer " + tok), data)
             signed = code == 200
             if not signed:
                 note, tok = "The signed-in search answered %s. Showing public results." % (code or "nothing"), None
         if not signed:
-            code, raw = http(HYDRA + "?" + urllib.parse.urlencode(ps))
+            code, raw = http(SUGGEST if body else HYDRA + "?" + urllib.parse.urlencode(ps), jh, data)
         if code != 200:
             return None, "%s search answered %s" % (label, code or raw.decode("utf-8", "replace")[:100])
         try:
@@ -878,11 +919,42 @@ def portal(s, kinds, product, opts, label, raw=None):
         vers, prods = it.pop("vers"), it.pop("prods")
         if dedupe:
             doc_versions(it, vers, prods, v)
-    items = items[:ROWS]
+    items = items[:10 if body else ROWS]
+    if body:                                             # the matcher ranks loosely over everything: its count says nothing
+        return {"items": items, "total": len(items), "auth": "signed in as you" if signed else "public results", "note": note, "has_more": False,
+                "more": "https://access.redhat.com/search/?q=%s" % urllib.parse.quote(body["summary"]), "products": []}
     facets = (j.get("facet_counts") or {}).get("facet_fields", {}).get("standard_product") or []
     total = r.get("numFound", len(items))
     return {"items": items, "total": total, "auth": "signed in as you" if signed else "public results", "note": note, "has_more": (opts["page"] + 1) * rows < total,
             "more": "https://access.redhat.com/search/?q=%s" % urllib.parse.quote(raw or q_portal(s)), "products": [[facets[i], facets[i + 1]] for i in range(0, len(facets) - 1, 2)][:10]}
+
+
+def suggest(q, product, exact, opts):
+    """Red Hat's own matcher: it is given a short summary, the cleaned text, the product and the release, and ranks
+    solutions, articles, guides and errata itself. One request, no search form of ours involved."""
+    v = opts.get("ver")
+    key = ("suggest", q, product, exact, (v or {}).get("text"))
+    hit = _cache.get(key)
+    if hit and time.time() - hit[0] < 600:
+        return dict(hit[1])
+    f = forms(q, exact, False)[0]
+    if f["id"] or opts["page"] > 0:
+        return {"items": [], "total": 0, "auth": "public results", "has_more": False, "words": [],
+                "note": "Not asked: it works from the description of a problem, not from an ID." if f["id"] else ""}
+    words = f["phrases"] + f["words"]
+    body = {"summary": " ".join(words)[:300], "description": q[:2000]}
+    prod = product or (FAMILY[v["product"]] if v else "")
+    if prod:
+        body["product"] = prod
+    if v:
+        body["version"] = mine_of(v)
+    r = portal(f, [], "", opts, "Red Hat's suggestions", body=body)
+    if "error" not in r:
+        told = " and ".join(x for x in (prod, ("release " + mine_of(v)) if v else "") if x)
+        r["note"] = " ".join(x for x in ("Red Hat's own matcher, given the text%s. Its order is Red Hat's." % ((", " + told) if told else "; type a release or narrow by product to tell it more"), r.get("note")) if x)
+        r["words"], r["how"], r["read"] = words, "", ""
+        _cache[key] = (time.time(), dict(r))
+    return r
 
 
 def cve(s, opts):
@@ -1241,7 +1313,8 @@ ERRATA_TEXT = laddered("errata", lambda s, p, o: portal(s, ["Errata"], p, o, "Er
 
 SOURCES = {
     "saved": ("Your saved items", lambda q, p, e, o: search_saved(plain(" ".join(forms(q, e)[0]["phrases"] + forms(q, e)[0]["words"])))),
-    "knowledge": ("Knowledge articles and solutions", laddered("knowledge", lambda s, p, o: portal(s, ["Solution", "Article"], p, o, "Knowledge"))),
+    "knowledge": ("Knowledge articles and solutions", laddered("knowledge", lambda s, p, o: portal(s, ["Solution", "Article"], p, o, "Knowledge"), whole=True)),
+    "suggest": ("Suggested by Red Hat", lambda q, p, e, o: suggest(q, p, e, o)),
     "jira": ("Jira", laddered("jira", jira)),
     "bugzilla": ("Bugzilla", laddered("bugzilla", bugzilla)),
     "upstream": ("Upstream (Foreman, Katello, Pulp, Candlepin)", laddered("upstream", upstream, False)),
@@ -1269,7 +1342,7 @@ a{color:#0066cc;text-decoration:none}a:hover{text-decoration:underline}
 mark{background:#fff3b0;padding:0 1px;border-radius:2px}
 .srcn{font-size:11px;padding:1px 7px;border-radius:9px;background:#e7e7e7;min-width:72px;text-align:center;white-space:nowrap}
 .chip{display:inline-block;padding:2px 9px;border-radius:11px;background:#e7e7e7;color:#151515;font-size:12px;cursor:pointer;margin:2px 3px 2px 0;border:0;font-family:inherit}
-.chip:hover{background:#d2d2d2}.chip.on{background:#0066cc;color:#fff}.chip.ph{display:none}.k-cve{background:#fce3e3}.k-erratum,.k-errata{background:#e2f0ff}.k-jira{background:#eae6fb}.k-kcs,.k-knowledge{background:#e4f5e8}.k-bugzilla{background:#fdf0d5}.k-upstream{background:#e0f3f3}.k-docs{background:#f0eadf}.k-confluence{background:#e6eefb}
+.chip:hover{background:#d2d2d2}.chip.on{background:#0066cc;color:#fff}.chip.ph{display:none}.k-cve{background:#fce3e3}.k-erratum,.k-errata{background:#e2f0ff}.k-jira{background:#eae6fb}.k-kcs,.k-knowledge{background:#e4f5e8}.k-suggest{background:#fde2ef}.k-bugzilla{background:#fdf0d5}.k-upstream{background:#e0f3f3}.k-docs{background:#f0eadf}.k-confluence{background:#e6eefb}
 .sbar{background:#fff;border:1px solid #d2d2d2;border-left:4px solid #0066cc;border-radius:8px;padding:8px 14px;margin:12px 22px 0}.sl{margin:3px 0;line-height:1.6}
 .lab{display:inline-block;min-width:96px;font-size:11px;text-transform:uppercase;letter-spacing:.05em;color:#6a6e73}
 .sq{font-family:"Red Hat Mono",Menlo,Consolas,monospace;font-size:13px;background:#f3f3f3;padding:2px 7px;border-radius:4px;word-break:break-word}
@@ -1305,7 +1378,7 @@ mark{background:#fff3b0;padding:0 1px;border-radius:2px}
 <div id="vs"><div id="said"></div><div class="best" id="best"></div><div id="main"></div><div class="quiet" id="quiet"></div></div><div id="vp" style="display:none"></div>
 <script>
 var T='@TOKEN@',PUB='@PUBLIC@',S=@SOURCES@,STOP=@STOP@,product='',SAVED={},HITS={},ITEMS={},WORDS={},HAS={},BEST={},PAGES={},FOUND={},ON=[],SEARCHED='',Q='',SAID=0,SHOW=4,ORDER=Object.keys(S),$=function(i){return document.getElementById(i)};
-var SHORT={knowledge:'Article',jira:'Jira',bugzilla:'Bugzilla',upstream:'Upstream',confluence:'Confluence',errata:'Erratum',cve:'CVE',docs:'Docs'},PL={knowledge:'Articles',jira:'Jira',bugzilla:'Bugzilla',upstream:'Upstream',confluence:'Confluence',errata:'Errata',cve:'CVEs',docs:'Docs',cases:'Cases'},STOPS={};STOP.forEach(function(w){STOPS[w]=1});
+var SHORT={knowledge:'Article',suggest:'Suggested',jira:'Jira',bugzilla:'Bugzilla',upstream:'Upstream',confluence:'Confluence',errata:'Erratum',cve:'CVE',docs:'Docs'},PL={knowledge:'Articles',suggest:'Suggested',jira:'Jira',bugzilla:'Bugzilla',upstream:'Upstream',confluence:'Confluence',errata:'Errata',cve:'CVEs',docs:'Docs',cases:'Cases'},STOPS={};STOP.forEach(function(w){STOPS[w]=1});
 function E(s){return String(s==null?'':s).replace(/[&<>"]/g,function(c){return {'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]})}
 function ls(k,d){try{var v=localStorage.getItem(k);return v===null?d:JSON.parse(v)}catch(e){return d}}
 function lss(k,v){try{localStorage.setItem(k,JSON.stringify(v))}catch(e){}}
@@ -1372,7 +1445,7 @@ function pack(){var w=$('main').querySelector('.wrap');if(!w)return;var cards=OR
 window.addEventListener('resize',function(){var w=$('main').querySelector('.wrap');if(w&&ncols(w,w.querySelectorAll('.card').length)!==w._n)pack()});
 function keyOf(k,x){var t=String(x.title||'');return k==='jira'||k==='bugzilla'?t.split(':')[0]:(/RH[SBE]A-\d{4}:\d+|CVE-\d{4}-\d+/.exec(t)||[''])[0]}
 function best(k){BEST[k]=ITEMS[k].slice(0,3).map(function(x,i){return {k:k,i:i,x:x,m:x._m||{s:0}}}).filter(function(e){return e.m.s>=1.5&&e.m.run&&(k!=='docs'||e.m.seq!==false)}).sort(function(a,b){return b.m.s-a.m.s||a.i-b.i}).slice(0,k==='knowledge'?2:1);
- var all=[];ORDER.forEach(function(s){(BEST[s]||[]).forEach(function(e){all.push(e)})});all.sort(function(a,b){return b.m.s-a.m.s||ORDER.indexOf(a.k)-ORDER.indexOf(b.k)});all=all.slice(0,8);
+ var all=[];ORDER.forEach(function(s){(BEST[s]||[]).forEach(function(e){all.push(e)})});all.sort(function(a,b){return b.m.s-a.m.s||ORDER.indexOf(a.k)-ORDER.indexOf(b.k)});var bu={};all=all.filter(function(e){var u=e.x.url;if(u&&bu[u])return false;bu[u]=1;return true}).slice(0,8);
  $('best').innerHTML=all.length?'<div class="bh">Best matches <span class="dim" style="font-weight:400">the closest result from each site: the most of what was searched, among each site\'s first answers</span></div>'+all.map(function(e,idx){var x=e.x,nm='',key=e.k==='knowledge'?'':keyOf(e.k,x);
   if(key)all.forEach(function(a,ai){if(!nm&&a.k==='knowledge'&&(a.x.ids||[]).some(function(d){return d.id===key}))nm='<span class="dim nm" title="the article lists '+E(key)+'">'+(ai<idx?'↑ named in the article above':'↓ named in the article below')+'</span>'});
   return '<div class="bi"><span class="srcn k-'+e.k+'">'+E(SHORT[e.k]||S[e.k])+'</span>'+star(e.k,e.i)+'<a class="bt" target="_blank" rel="noopener" href="'+E(x.url)+'">'+hl(x.title,WORDS[e.k])+'</a><span class="mt '+e.m.c+'">'+e.m.tag+'</span>'+pills(x)+vn(x,0)+nm+'</div>'}).join(''):''}
@@ -1394,6 +1467,7 @@ function said(j){var v=j.version,s=j.searched||Q.replace(/\s+/g,' ').trim(),G='h
   (v?' <span class="vchip" title="'+(v.from==='typed'?'from the version box':'read from your paste; type another in the version box to change it')+'">'+E(v.text)+'</span>'+(v.from==='typed'?'':' <span class="dim">read from your paste</span>'):'')+
   ' <span class="dim" id="sq2"'+(changed?' title="dates, host names, addresses and ids taken out">'+(j.picked?'the error line of your paste, cleaned':'cleaned'):'>')+'</span> <span class="dim" id="readl"></span></div>'+
   ((j.others||[]).length?'<div class="sl"><span class="lab">Other errors</span>'+j.others.map(function(x){return '<button class="chip" data-q="'+E(x)+'" title="search this line instead: '+E(x)+'">'+E(x.length>70?x.slice(0,70)+'...':x)+'</button>'}).join('')+'</div>':'')+
+  ((j.parts||[]).length?'<div class="sl"><span class="lab">Search a part</span>'+j.parts.map(function(x){return '<button class="chip" data-q="'+E(x)+'" title="search only this part of the line">'+E(x.length>70?x.slice(0,70)+'...':x)+'</button>'}).join('')+'</div>':'')+
   '<div class="sl" id="found"></div></div>';
  found();remember(s,v)}
 /* what went to the sites replaces the cleaned line; the line stays readable beside it and whole on hover */
@@ -1704,6 +1778,7 @@ class H(BaseHTTPRequestHandler):
             out["searched"], out["picked"] = q, picked
             if page == 0:
                 out["others"] = error_lines(qs.get("q", ""), line) if picked else []
+                out["parts"] = parts_of(q)
                 try:
                     f0 = forms(q, bool(qs.get("exact")))[0]
                     out["web"] = q if f0["id"] else shown(f0)
