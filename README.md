@@ -15,6 +15,8 @@ same search over your cases in Lightning.
 - **One file, nothing to install.** Python 3.8 or newer, standard library only.
 - **Runs on your own machine.** It listens on 127.0.0.1 only.
 - **Works without keys.** Every site shows its public results. Your own keys add what your account may see.
+- **Two ways to search.** *Plain* sends your line to each site as you wrote it; *tuned* shortens it and tries other
+  forms. One click switches between them.
 - **The same search every time.** Fixed rules pick the error line, clean it and build the search.
 
 ## Quick start
@@ -66,13 +68,13 @@ tab.
 flowchart LR
     A[Your paste or words] --> B[Pick the line that carries the error]
     B --> C[Clean it: dates, host names, addresses and ids out]
-    C --> D[Build the search: the message, then its distinctive words]
+    C --> D[Plain: the line as written. Tuned: the message, then its distinctive words]
     D --> E1[Customer Portal: articles, suggestions, docs, errata, CVEs]
     D --> E2[Jira and Confluence]
     D --> E3[Bugzilla]
     D --> E4[Upstream: Redmine and GitHub]
     D --> E5[Lightning: a link only]
-    E1 --> F[One page: best matches, status, your release]
+    E1 --> F[One page: every site's answers, status, your release]
     E2 --> F
     E3 --> F
     E4 --> F
@@ -84,14 +86,32 @@ flowchart LR
    `error` of a JSON or `key=value` line. The other error lines are offered as buttons.
 2. **Clean it.** Dates, the host name of a syslog prefix, host names, addresses, UUIDs, process numbers and package
    versions are taken out. The page shows what was actually searched.
-3. **Build the search.** A long line is searched by the message of its exception first. If a site finds nothing,
-   its distinctive words are tried once. For knowledge articles a message of several clauses is searched whole and
-   by its last clause, and the two answers are merged. Short names are read as the words the sites use (CV as content view, AK as
-   activation key; the table `ABBR` in `rhfind.py`).
-4. **Ask every site at once.** One search is one to four requests per site. Nothing is downloaded in
-   bulk. Answers are remembered for ten minutes while rhfind runs.
-5. **Show one page.** Each site's results keep that site's order. Jira and Bugzilla have no useful order of their
-   own, so their first page is ordered by how much of the search each result holds.
+3. **Build the search.** This depends on the search mode (see below). In plain mode the cleaned line goes to each
+   site as it is. In tuned mode a long line is searched by the message of its exception first; if a site finds
+   nothing, its distinctive words are tried once; for knowledge articles a message of several clauses is searched
+   whole and by its last clause, and the two answers are merged; short names are read as the words the sites use
+   (CV as content view, AK as activation key; the table `ABBR` in `rhfind.py`). Error numbers and codes such as
+   `Errno 13`, `404` or `ORA-01555` are kept in both modes.
+4. **Ask every site at once.** In plain mode one search is one request per site, in tuned mode one to four. Nothing
+   is downloaded in bulk. Answers are remembered for ten minutes while rhfind runs.
+5. **Show one page.** In plain mode each site's results keep that site's own order. In tuned mode Jira and Bugzilla,
+   which have no useful order of their own, are ordered by how much of the search each result holds, and a Best
+   matches list leads the page.
+
+### Plain and tuned
+
+The **search:** link beside the theme link switches the mode, runs the search again, and is remembered by your
+browser. Plain is the default.
+
+| | Plain | Tuned |
+|---|---|---|
+| What each site receives | the cleaned line, as you wrote it | a shortened form of the line |
+| Requests per site | one | one to four (other forms when nothing comes back) |
+| Order of results | each site's own | Jira and Bugzilla by how much of the search a result holds |
+| Best matches | no | yes |
+
+Plain suits a line you have already picked and want searched exactly; tuned suits a long or messy line. Your own
+operators (`"a phrase"`, `-word`) and the **exact phrase** box work in both.
 
 ## Reading the results
 
@@ -99,11 +119,13 @@ flowchart LR
 
 - **Searched for** shows the words the sites were asked for, your release, and two Google links for the same words.
 - **Search a part** offers the clauses of the line as buttons; press one to search only that part.
-- **Suggested by Red Hat** is the Customer Portal's own matcher: given your text, the product and the release, it
-  returns the solutions, articles, guides and errata it would suggest, in its own order.
+- **Suggested by Red Hat** is the Customer Portal's own matcher: given your whole cleaned line, the product and the
+  release, it returns the solutions, articles, guides and errata it would suggest, in its own order.
+- **also in Suggested** and **also in Articles** mark an article that both the knowledge search and Red Hat's matcher
+  found.
 - **Found** says what each site returned, and in grey the sites with nothing, the ones that need your sign-in and
   the ones not searched. Click one to go to it.
-- **Best matches** lists the closest result from each site. A bug or erratum that the article names is marked
+- **Best matches** (tuned mode) lists the closest result from each site. A bug or erratum that the article names is marked
   *named in the article above*.
 - Every result carries a **match tag** (*exact phrase*, *all words in title*, *all words*, *missing stale_lock*) and a
   **status** in colour: green for fixed or done, blue for being worked on, amber for open, grey for closed without a
