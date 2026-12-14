@@ -127,6 +127,12 @@ operators (`"a phrase"`, `-word`) and the **exact phrase** box work in both.
   the ones not searched. Click one to go to it.
 - **Best matches** (tuned mode) lists the closest result from each site. A bug or erratum that the article names is marked
   *named in the article above*.
+- Each result line says what it is:
+  - an article or solution: its number, product and date (`Solution 3153991 · Red Hat Subscription Management · 2026-04-07`);
+  - an erratum: its severity, the products and releases it is for, and its one-line summary;
+  - a CVE: its severity and CVSS score, the affected packages, and a short status per release
+    (`fix deferred: RHEL 7 · not affected: RHEL 8, 9, 10`);
+  - a documentation page: the product and version, the guide and the section.
 - Every result carries a **match tag** (*exact phrase*, *all words in title*, *all words*, *missing stale_lock*) and a
   **status** in colour: green for fixed or done, blue for being worked on, amber for open, grey for closed without a
   fix. Errata and CVEs show their severity.
@@ -137,6 +143,9 @@ operators (`"a phrase"`, `-word`) and the **exact phrase** box work in both.
 - CVEs are searched only for a CVE, an erratum, a short name or security words. *Search CVEs anyway* is one click.
 - **Sources** picks which sites to search. **exact phrase** treats everything you typed as one phrase, and
   **newest first** orders every site by date. Your own operators work: `"a phrase"` and `-word`.
+- The **date** list keeps results updated in the past month, year, 2 years or 5 years, on every site.
+- The **bugs** list filters the Jira and Bugzilla cards: open only, fixed only, or everything but the issues closed
+  without a fix.
 
 ## Your release
 
@@ -152,7 +161,7 @@ rhfind reads it from the paste when the paste names one. Then:
 After a search you can also narrow every site to one product. Jira and Bugzilla use their own product names: the
 table `PRODUCTS` in `rhfind.py` maps them (add a line for another product).
 
-## Saved, Recent and themes
+## Saved, Recent, themes and layout
 
 - **Saved.** The star on a result keeps it in your own list, with a note and tags if you add them. After a search,
   a number on the Saved tab says how many saved items match it. The list is `~/.config/rhfind/saved.json`, readable
@@ -160,6 +169,10 @@ table `PRODUCTS` in `rhfind.py` maps them (add a line for another product).
 - **Recent.** Off unless you switch it on. Your browser then keeps your last 25 searches: only the cleaned text and
   the release, never your whole paste.
 - **Themes.** The theme link switches between light, dark and neon. Your browser remembers the choice.
+- **Wide.** On a large screen, **wide: on** shows more, narrower columns of cards.
+- **Arrange cards.** With **arrange cards: on**, each card can be moved with its arrows or by dragging its title
+  bar, and folded to its title. Your browser keeps the order; **reset order** restores the standard one, and
+  switching the option off shows the standard order without losing yours.
 
 ![The Saved tab](docs/images/saved.png)
 

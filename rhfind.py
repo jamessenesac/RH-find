@@ -32,7 +32,7 @@ from itertools import zip_longest
 import argparse, base64, colorsys, hmac, json, os, re, secrets, sys, threading, time, urllib.error, urllib.parse, urllib.request, webbrowser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-VERSION = "1.7"
+VERSION = "1.7.1"
 UA = "rhfind/%s (a personal search helper; a few requests per search and source)" % VERSION
 CONF = os.environ.get("RHFIND_CONFIG") or os.path.join(os.path.expanduser("~"), ".config", "rhfind", "keys.json")
 HYDRA = "https://access.redhat.com/hydra/rest/search/kcs"           # the Customer Portal's own search, public results
@@ -519,7 +519,7 @@ def laddered(name, fn, uses_product=True, whole=False):
     and a question already being asked is waited for, not asked twice. With whole, a message that the "error: ..." rule
     would cut to its last part is searched both ways, whole and cut, and the two answers are merged."""
     def run(q, product, exact, opts):
-        key = (name, q, product, exact, opts["sort"], opts["page"], (opts.get("ver") or {}).get("text"))
+        key = (name, q, product, exact, opts["sort"], opts["page"], (opts.get("ver") or {}).get("text"), opts.get("days"), opts.get("status"))
         hit = _cache.get(key)
         if hit and time.time() - hit[0] < 600:
             return dict(hit[1])
@@ -678,6 +678,29 @@ FAM_WORD = {"Satellite": "Satellite", "RHEL": "Enterprise Linux", "OpenShift": "
 def mine_of(v):
     """The user's release as the sites write it: "6.15", "4.14", "2.5"; RHEL by its major release."""
     return str(v["major"]) if v["product"] == "RHEL" or v["minor"] is None else "%d.%d" % (v["major"], v["minor"])
+def since_of(opts):
+    """The date filter as YYYY-MM-DD, or "" for any date."""
+    d = opts.get("days") or 0
+    return time.strftime("%Y-%m-%d", time.gmtime(time.time() - d * 86400)) if d else ""
+
+
+DAYS = {"30": 30, "365": 365, "730": 730, "1825": 1825}       # the date filter's choices: past month, year, 2 years, 5 years
+FIXED_BZ = ("ERRATA", "CURRENTRELEASE", "NEXTRELEASE", "UPSTREAM", "RAWHIDE")
+
+
+def status_ok(status, res, fixed_res=None):
+    """The status filter for Jira and Bugzilla: open = no resolution yet; fixed = closed with a fix;
+    nofix = everything but closed without a fix."""
+    res = str(res or "")
+    if status == "open":
+        return not res
+    if status == "fixed":
+        return bool(res) and (res in fixed_res if fixed_res else not NOT_FIXED.search(res))
+    if status == "nofix":
+        return not res or (res in fixed_res if fixed_res else not NOT_FIXED.search(res))
+    return True
+
+
 NOT_FIXED = re.compile(r"(?i)won'?t|wontfix|not a bug|notabug|duplicate|cannot reproduce|cantfix|insufficient|obsolete|deferred|rejected|declined|eol|migrated")
 
 
@@ -818,6 +841,84 @@ def doc_key(title):
     return re.sub(r"\s\d+(?:\.\d+)*\b", "", re.sub(r"^(?:chapter|appendix)?\s*[\dA-Z]{0,3}(?:\.\d+)*\.\s+", "", title, flags=re.I)).lower()
 
 
+def short_prod(name):
+    """Red Hat Enterprise Linux 9 -> RHEL 9; Red Hat Satellite 6.15 -> Satellite 6.15."""
+    name = str(name).replace("Red Hat Enterprise Linux", "RHEL").replace("Red Hat OpenShift Container Platform", "OCP")
+    return re.sub(r"^Red Hat\s+", "", name).strip()
+
+
+def join_versions(names):
+    """[RHEL 8, RHEL 9, Satellite 6.15] -> RHEL 8, 9 · Satellite 6.15: one name, then its versions."""
+    groups = {}
+    for n in names:
+        m = re.match(r"(.*?)\s+(\d[\w.]*)$", n)
+        base, ver = (m.group(1), m.group(2)) if m else (n, "")
+        groups.setdefault(base, [])
+        if ver and ver not in groups[base]:
+            groups[base].append(ver)
+    return ", ".join((b + " " + ", ".join(sorted(vs, key=lambda x: [int(t) if t.isdigit() else 0 for t in re.split(r"\D+", x) if t]))).strip() for b, vs in groups.items())
+
+
+def errata_release(d):
+    """The products and releases an erratum is for, from its product filter (product|variant|version|arch)."""
+    names = []
+    for f in d.get("portal_product_filter") or []:
+        parts = str(f).split("|")
+        if len(parts) >= 3 and parts[0]:
+            ver = parts[2].split(".")[0] if parts[0].startswith("Red Hat Enterprise Linux") and not parts[2].startswith("2.") else parts[2]
+            n = short_prod(parts[0] + " " + ver)
+            if n not in names:
+                names.append(n)
+    if not names:
+        names = [short_prod(x) for x in (d.get("portal_product_names") or [])[:2]]
+    return join_versions(names)
+
+
+def cve_packages(pkgs):
+    """satellite:el8/rubygem-katello -> rubygem-katello; at most four, each once."""
+    names = []
+    for x in pkgs:
+        n = str(x).rsplit("/", 1)[-1]
+        if n and n not in names:
+            names.append(n)
+    if not names:
+        return ""
+    return ("package: " if len(names) == 1 else "packages: ") + ", ".join(names[:4]) + (" +%d more" % (len(names) - 4) if len(names) > 4 else "")
+
+
+CVE_STATES = ["Affected", "Fix deferred", "Will not fix", "Under investigation", "Fixed", "Not affected", "Out of support scope"]
+
+
+def cve_status(d):
+    """Short status per release: affected: RHEL 8, 9 · not affected: RHEL 10 · out of support: RHEL 6, 7."""
+    by = {}
+    for x in d.get("platform_state") or d.get("platform_state_string") or []:
+        prod, _, state = str(x).partition("|")
+        if prod and state:
+            by.setdefault(state.strip(), []).append(short_prod(prod.split(" for ")[0]))     # Satellite 6.16 for RHEL 8 -> Satellite 6.16
+    order = sorted(by, key=lambda st: CVE_STATES.index(st) if st in CVE_STATES else len(CVE_STATES))
+    out = []
+    for st in order[:4]:
+        names = join_versions(by[st]).split(", ")
+        out.append("%s: %s" % (st.lower().replace("out of support scope", "out of support"), ", ".join(names[:6]) + (" +%d more" % (len(names) - 6) if len(names) > 6 else "")))
+    return " · ".join(out)
+
+
+def doc_parts(title, prods, dver):
+    """Chapter 19. Errno Tapset - Red Hat Enterprise Linux 7 SystemTap Tapset Reference -> (SystemTap Tapset Reference, Chapter 19. Errno Tapset)."""
+    section, sep, rest = title.rpartition(" - ")
+    if not sep:
+        return "", ""
+    guide = rest
+    for p in sorted(prods, key=len, reverse=True):
+        if guide.startswith(p):
+            guide = guide[len(p):].strip()
+            break
+    if dver and guide.startswith(dver + " "):
+        guide = guide[len(dver):].strip()
+    return guide, section.strip()
+
+
 def portal(s, kinds, product, opts, label, raw=None, body=None):
     """The Customer Portal search for some document kinds: Solution/Article, Documentation, Errata, Cve. With body, the
     portal's matcher is asked instead (one POST: summary, description, product, version) and its documents are read the same way."""
@@ -832,6 +933,8 @@ def portal(s, kinds, product, opts, label, raw=None, body=None):
     if "Solution" in kinds and opts["page"] == 0:
         params += [("facet", "true"), ("facet.field", "standard_product"), ("facet.limit", 12), ("facet.mincount", 1)]
     params.append(("fq", "language:en"))                 # the sites also hold translations; the search is in English
+    if opts.get("days"):
+        params.append(("fq", "lastModifiedDate:[NOW-%dDAYS TO *]" % opts["days"]))
     tok, note = access_token()
     signed = False
 
@@ -874,7 +977,10 @@ def portal(s, kinds, product, opts, label, raw=None, body=None):
         docs = top + [keyed.get(doc_key(str(d.get("allTitle") or d.get("title") or "")), d) if str(d.get("documentation_version") or "") != mine else d for d in docs]
         docs = [d for i, d in enumerate(docs) if d not in docs[:i]]
     items, seen = [], {}
+    since = since_of(opts)
     for d in docs:
+        if since and str(d.get("lastModifiedDate") or "")[:10] < since:     # the matcher takes no date: its answers are cut here
+            continue
         prods = d.get("standard_product") or d.get("product") or []
         prods = prods if isinstance(prods, list) else [str(prods)]
         prod = ", ".join(prods[:2])
@@ -888,20 +994,32 @@ def portal(s, kinds, product, opts, label, raw=None, body=None):
             if k in seen:
                 seen[k]["vers"].append((dver, d.get("view_uri") or "", title))
                 continue
-        try:
-            cc, c365 = int(d.get("caseCount") or 0), int(d.get("caseCount_365") or 0)
-        except (TypeError, ValueError):
-            cc = c365 = 0
+        artno = re.search(r"/(?:solutions|articles|kb)/(\d+)", str(d.get("view_uri") or "")) if kind in ("Solution", "Article") else None   # the article number
+        label, extra, short, sevx = kind + ((" " + artno.group(1)) if artno else ""), [], "", ""
+        if kind == "Errata":                            # severity, product and release, the one-line summary
+            prod = errata_release(d) or prod
+            short = " ".join(str(d.get("portal_summary") or "").split())
+            sevx = str(d.get("portal_severity") or "")
+            sevx = sevx if sevx in ("Critical", "Important", "Moderate", "Low") else ""
+        elif kind == "Cve":                             # severity and score, packages, status per release
+            label = "CVE"
+            sevx = str(d.get("cve_threatSeverity") or "")
+            extra = [("CVSS %s" % d["cvss3_base_score"]) if d.get("cvss3_base_score") else "",
+                     cve_packages(d.get("release_packages") or []),
+                     cve_status(d)]
+        elif kind == "Documentation":                   # version, guide name and section
+            if dver and prod and not prod.endswith(" " + dver):
+                prod = prods[0] + " " + dver
+            extra = list(doc_parts(title, prods, dver))
         vnote = ""
         if v and kind == "Errata":
             vnote = errata_versions(d.get("portal_product_filter") or [], v)
         elif v and kind in ("Solution", "Article"):
             vnote = mentions(title + " " + text, prods, v)
-        it = {"title": title, "url": d.get("view_uri") or "", "snippet": " ".join(str(d.get("abstract") or d.get("publishedAbstract") or "").split())[:320],
+        it = {"title": title, "url": d.get("view_uri") or "", "snippet": short or " ".join(str(d.get("abstract") or d.get("publishedAbstract") or "").split())[:320],
               "text": " ".join(" ".join(str(d.get(k) or "") for k in ("abstract", "issue", "solution_environment", "solution_rootcause", "solution_resolution", "portal_synopsis", "portal_description")).split())[:2500],
               "vers": [(dver, d.get("view_uri") or "", title)], "prods": prods,
-              "meta": " \u00b7 ".join(x for x in (kind, prod, str(d.get("lastModifiedDate") or "")[:10], "subscription needed" if d.get("requires_subscription") and not signed else "",
-                                                  ("linked to %d cases%s" % (cc, (", %d in the last year" % c365) if c365 else "")) if cc else "",
+              "meta": " \u00b7 ".join(x for x in (label, prod, *extra, str(d.get("lastModifiedDate") or "")[:10],
                                                   ("KCS state: " + str(d["kcsState"])) if d.get("kcsState") and str(d["kcsState"]) != "verified" else "",
                                                   "not published (internal)" if str(d.get("hasPublishedRevision", "true")).lower() == "false" else "",
                                                   ("fixes bug " + ", ".join(b for b in (d.get("portal_BZ") or []) if b in opts["bugs"])[:60]) if opts.get("bugs") and set(d.get("portal_BZ") or []) & opts["bugs"] else "") if x),
@@ -909,8 +1027,8 @@ def portal(s, kinds, product, opts, label, raw=None, body=None):
         if vnote:
             it["vnote"] = vnote
         sv = re.match(r"\(RH[SBE]A-[\d:]+\)\s*(Critical|Important|Moderate|Low):", title)
-        if sv:
-            it["sev"] = sv.group(1)
+        if sv or sevx:
+            it["sev"] = sv.group(1) if sv else sevx
         if dedupe:
             seen[k] = it
         items.append(it)
@@ -932,7 +1050,7 @@ def suggest(q, product, exact, opts):
     """Red Hat's own matcher: it is given a short summary, the cleaned text, the product and the release, and ranks
     solutions, articles, guides and errata itself. One request, no search form of ours involved."""
     v = opts.get("ver")
-    key = ("suggest", q, product, exact, (v or {}).get("text"))
+    key = ("suggest", q, product, exact, (v or {}).get("text"), opts.get("days"))
     hit = _cache.get(key)
     if hit and time.time() - hit[0] < 600:
         return dict(hit[1])
@@ -981,7 +1099,15 @@ def jira(s, product, opts):
     auth = atlassian_auth()
     proj = (PRODUCTS.get(product) or {}).get("jira")
     scope = ("project in (%s) AND " % ", ".join(proj)) if proj else ""
+    if since_of(opts):
+        scope += 'updated >= "%s" AND ' % since_of(opts)
+    st_f = opts.get("status") or ""
+    scope += {"open": "statusCategory != Done AND ", "fixed": "statusCategory = Done AND "}.get(st_f, "")
     need = (opts["page"] + 1) * ROWS
+    if st_f in ("fixed", "nofix"):                      # a closed issue's resolution is checked here: ask for more
+        need_ask = min(100, need * 3)
+    else:
+        need_ask = need
     fields = "summary,status,resolution,updated,fixVersions,versions,issuelinks"
     note, signed, tier = "", bool(auth), {}
 
@@ -1004,24 +1130,26 @@ def jira(s, product, opts):
         issues, err = ask(jql_all, 1)
     elif opts.get("plain"):                             # plain mode: one search, in Jira's own order
         jql_all = scope + q_text(s) + (" ORDER BY updated DESC" if opts["sort"] == "new" else "")
-        issues, err = ask(jql_all, need)
+        issues, err = ask(jql_all, need_ask)
     elif opts["sort"] == "new":
         jql_all = scope + q_text(s) + " ORDER BY updated DESC"
-        issues, err = ask(jql_all, need)
+        issues, err = ask(jql_all, need_ask)
     else:                                               # Jira gives no ranking, so: the issues with every word in the title first, then the rest
         jql_all = scope + q_text(s) + " ORDER BY updated DESC"
-        issues, err = ask(scope + q_text(s, "summary") + " ORDER BY updated DESC", need)
+        issues, err = ask(scope + q_text(s, "summary") + " ORDER BY updated DESC", need_ask)
         if issues is not None:
             for i in issues:
                 tier[i.get("key")] = "every word is in the title"
             if len(issues) < need:
-                rest, err = ask(jql_all, need)
+                rest, err = ask(jql_all, need_ask)
                 if rest is not None:
                     issues += [i for i in rest if i.get("key") not in tier]
                 else:
                     err = "" if issues else err
     if issues is None:
         return {"error": err}
+    if st_f and not s["id"]:
+        issues = [i for i in issues if status_ok(st_f, ((i.get("fields") or {}).get("resolution") or {}).get("name"))]
     items = []
     for i in issues[opts["page"] * ROWS:need]:
         f = i.get("fields") or {}
@@ -1074,13 +1202,18 @@ def bugzilla(s, product, opts):
         base = {"include_fields": fields}
         if (PRODUCTS.get(product) or {}).get("bugzilla"):
             base["product"] = PRODUCTS[product]["bugzilla"]
+        if since_of(opts):
+            base["last_change_time"] = since_of(opts)             # changed on or after
+        st_f = opts.get("status") or ""
+        if st_f:
+            base["resolution"] = {"open": ["---"], "fixed": list(FIXED_BZ), "nofix": ["---"] + list(FIXED_BZ)}[st_f]     # --- is no resolution yet
         p = dict(base, quicksearch=text, limit=need + 1, order="changeddate DESC")
         words = " ".join(s["words"] + ['"%s"' % x for x in s["phrases"]])
         p2 = dict(base, f1="content", o1="matches", v1=words, limit=need + 1, order="changeddate DESC" if opts["sort"] == "new" else "relevance DESC")
         if opts.get("plain"):                           # plain mode: Bugzilla's own full-text search only, in its own order
             p = None
-        pair = together((lambda: ask("%s/rest/bug?%s" % (BZ, urllib.parse.urlencode(p)))) if p else (lambda: ([], "")),
-                        (lambda: ask("%s/rest/bug?%s" % (BZ, urllib.parse.urlencode(p2)))) if not s["minus"] else (lambda: ([], "")))
+        pair = together((lambda: ask("%s/rest/bug?%s" % (BZ, urllib.parse.urlencode(p, doseq=True)))) if p else (lambda: ([], "")),
+                        (lambda: ask("%s/rest/bug?%s" % (BZ, urllib.parse.urlencode(p2, doseq=True)))) if not s["minus"] else (lambda: ([], "")))
         (bugs, err), (more, err2) = [x if isinstance(x, tuple) else (None, "Bugzilla failed: %s" % x.get("error", "")) for x in pair]
         for b in bugs or []:
             tier[b.get("id")] = "every word is in the title"
@@ -1092,6 +1225,8 @@ def bugzilla(s, product, opts):
             elif not bugs:
                 err = err2
         if bugs is not None:
+            if st_f or since_of(opts):                  # the same filters once more on what came back
+                bugs = [b for b in bugs if status_ok(st_f, b.get("resolution"), FIXED_BZ) and str(b.get("last_change_time") or "")[:10] >= since_of(opts)]
             bugs = bugs[opts["page"] * ROWS:]
     if bugs is None:
         return {"error": err}
@@ -1133,6 +1268,8 @@ def upstream(s, product, opts):
     rm, rm_more, rm_err = [], False, ""
     if not s["id"] and not opts.get("plain"):             # plain mode skips the title-first step
         p = {"subject": "~" + plainq, "status_id": "*", "limit": need, "sort": "updated_on:desc"}
+        if since_of(opts):
+            p["updated_on"] = ">=" + since_of(opts)
         code, raw = http(REDMINE + "/issues.json?" + urllib.parse.urlencode(p))
         try:
             j = json.loads(raw) if code == 200 else {}
@@ -1168,9 +1305,11 @@ def upstream(s, product, opts):
                        "state": m.group(2),
                        "meta": " · ".join(y for y in ("Foreman project", "updated " + str(x.get("datetime") or "")[:10]) if y)})
         rm_more = rm_more or int(j.get("total_count") or 0) > need
-    rm = [x for x in rm if not any(mm in x["title"].lower() for mm in minus)][page * UP_RM:need]
+    since = since_of(opts)
+    dated = lambda x: not since or (re.search(r"updated (\d{4}-\d\d-\d\d)", x.get("meta", "")) or [0, "9999"])[1] >= since   # Redmine's full-text search takes no date
+    rm = [x for x in rm if not any(mm in x["title"].lower() for mm in minus) and dated(x)][page * UP_RM:need]
     gh, gh_more = [], False
-    q = " ".join(words + ["NOT " + m for m in s["minus"]] + [GH_SCOPE])
+    q = " ".join(words + ["NOT " + m for m in s["minus"]] + [GH_SCOPE] + (["updated:>=" + since_of(opts)] if since_of(opts) else []))
     p = {"q": q, "per_page": UP_GH, "page": page + 1}
     if opts["sort"] == "new":
         p.update(sort="updated", order="desc")
@@ -1234,7 +1373,7 @@ def atlassian_auth():
 
 def confluence(s, product, opts):
     auth = atlassian_auth()
-    cql = "type in (page, blogpost) AND " + q_text(s) + (" ORDER BY lastmodified DESC" if opts["sort"] == "new" else "")
+    cql = "type in (page, blogpost) AND " + ('lastmodified >= "%s" AND ' % since_of(opts) if since_of(opts) else "") + q_text(s) + (" ORDER BY lastmodified DESC" if opts["sort"] == "new" else "")
     url = "%s/wiki/rest/api/search?%s" % (JIRA, urllib.parse.urlencode({"cql": cql, "limit": ROWS, "start": opts["page"] * ROWS}))
     code, raw = http(url, auth)
     note, signed = "", bool(auth)
@@ -1395,6 +1534,8 @@ mark{background:#fff3b0;padding:0 1px;border-radius:2px}
 .best{background:#fff;border:1px solid #d2d2d2;border-radius:8px;margin:12px 22px 0;padding:6px 14px}.best:empty{display:none}.bh{font-weight:700;padding:4px 0 6px}
 .bi{padding:5px 0;border-top:1px solid #f0f0f0;display:flex;gap:6px;align-items:baseline;flex-wrap:wrap}.bi a.bt{font-weight:600}
 .wrap{padding:14px 22px;display:flex;gap:14px;align-items:flex-start}.col{flex:1 1 0;min-width:0;display:flex;flex-direction:column;gap:14px}
+.arc{display:none;gap:3px;margin-left:auto;align-items:center}.arc button{border:1px solid #c7c7c7;background:none;color:inherit;border-radius:4px;padding:0 6px;font-size:12px;line-height:18px;cursor:pointer}.grip{cursor:grab;opacity:.55;padding:0 3px}
+body.arr .arc{display:inline-flex}body.arr .ch[draggable]{cursor:grab}.card.fold>:not(.ch){display:none}.card.fold .ch{border-bottom:0}.card.drop{outline:2px dashed #0066cc;outline-offset:2px}
 .card{background:#fff;border:1px solid #d2d2d2;border-radius:8px;overflow:hidden;min-width:0}.ch{padding:9px 14px;border-bottom:1px solid #e7e7e7;display:flex;justify-content:space-between;gap:10px;align-items:baseline}
 .ch b{font-size:14px}.dim{color:#6a6e73;font-size:12px}.it{padding:8px 14px;border-bottom:1px solid #f0f0f0}.it.hid{display:none}.it .t{font-weight:600;line-height:1.35}.it .m{color:#6a6e73;font-size:12px;margin:3px 0}
 .it .t>a:visited,.bi a.bt:visited{color:#6b3fa0}
@@ -1419,7 +1560,7 @@ mark{background:#fff3b0;padding:0 1px;border-radius:2px}
 @THEMES@</style><script>try{var _t=JSON.parse(localStorage.getItem("rhfind.theme")||'"light"');if(_t==="dark"||_t==="neon")document.documentElement.setAttribute("data-theme",_t)}catch(e){}</script></head><body>
 <form class="top" id="f"><span class="logo">rh<span>find</span></span><span class="qw"><textarea id="q" rows="1" placeholder='Paste an error, a log line or a traceback; or type words, "a phrase", -aword, a CVE, an erratum, a bug key or an article number' autofocus></textarea><span class="foldb" id="foldb" role="button" style="display:none" title="show the whole paste"></span></span>
 <button>Search</button><nav class="tabs"><a href="#" id="tl" class="on">Results</a><a href="#" id="sl" title="your saved results">Saved<span class="badge" id="sbadge" title="saved items that match this search"></span></a><a href="#" id="rl">Recent</a><a href="#" id="kl">Keys</a><a href="#" id="ql" title="stop rhfind on this machine">Quit</a></nav></form>
-<div class="bar"><label><input type="checkbox" id="exact"> exact phrase</label><label><input type="checkbox" id="newest"> newest first</label><input id="ver" size="22" placeholder="version, e.g. 6.15, RHEL 9.4, OCP 4.14" title="The release you are working on. Results then say whether a fix or a page is for it. Left empty, rhfind reads it from the paste when the paste names one."><span class="srcw"><button type="button" class="sel" id="srcb"></button><span class="pop" id="srcp"></span></span><a href="#" id="model" title="plain: the cleaned line goes once to each site, and each site's own order is shown. tuned: rhfind shortens the line, tries other forms when nothing comes back, puts the closest results first and picks best matches. This browser remembers it.">search: plain</a><a href="#" id="themel" title="light, dark or neon; this browser remembers it">theme</a><span class="pb" id="prodbar"></span></div>
+<div class="bar"><label><input type="checkbox" id="exact"> exact phrase</label><label><input type="checkbox" id="newest"> newest first</label><select id="since" class="sel" title="Only results updated in this time, on every site"><option value="">any date</option><option value="30">past month</option><option value="365">past year</option><option value="730">past 2 years</option><option value="1825">past 5 years</option></select><select id="bstat" class="sel" title="Jira and Bugzilla: which issues and bugs to show"><option value="">bugs: any status</option><option value="open">bugs: open</option><option value="fixed">bugs: fixed</option><option value="nofix">bugs: hide closed without a fix</option></select><input id="ver" size="22" placeholder="version, e.g. 6.15, RHEL 9.4, OCP 4.14" title="The release you are working on. Results then say whether a fix or a page is for it. Left empty, rhfind reads it from the paste when the paste names one."><span class="srcw"><button type="button" class="sel" id="srcb"></button><span class="pop" id="srcp"></span></span><a href="#" id="model" title="plain: the cleaned line goes once to each site, and each site's own order is shown. tuned: rhfind shortens the line, tries other forms when nothing comes back, puts the closest results first and picks best matches. This browser remembers it.">search: plain</a><a href="#" id="themel" title="light, dark or neon; this browser remembers it">theme</a><a href="#" id="widel" title="more, narrower columns of cards on a large screen; this browser remembers it">wide: off</a><a href="#" id="arrl" title="on: move cards with the arrows or by dragging their title bar, and fold the ones you do not need. Off: the standard order. This browser remembers your order.">arrange cards: off</a><a href="#" id="arrr" title="the standard order again, nothing folded">reset order</a><span class="pb" id="prodbar"></span></div>
 <div id="vs"><div id="said"></div><div class="best" id="best"></div><div id="main"></div><div class="quiet" id="quiet"></div></div><div id="vp" style="display:none"></div>
 <script>
 var T='@TOKEN@',PUB='@PUBLIC@',S=@SOURCES@,STOP=@STOP@,product='',SAVED={},HITS={},ITEMS={},WORDS={},HAS={},BEST={},PAGES={},FOUND={},ON=[],SEARCHED='',Q='',SAID=0,SHOW=4,ORDER=Object.keys(S),$=function(i){return document.getElementById(i)};
@@ -1441,6 +1582,24 @@ var Theme={list:['light','dark','neon'],cur:function(){return document.documentE
  cycle:function(){var l=this.list;this.set(l[(l.indexOf(this.cur())+1)%l.length])}};
 $('themel').textContent='theme: '+Theme.cur();
 var MODE=ls('rhfind.mode','plain')==='tuned'?'tuned':'plain';$('model').textContent='search: '+MODE;$('model').onclick=function(e){e.preventDefault();MODE=MODE==='plain'?'tuned':'plain';lss('rhfind.mode',MODE);$('model').textContent='search: '+MODE;if(Q)run()};$('themel').onclick=function(e){e.preventDefault();Theme.cycle()};
+/* wide screen and arranged cards: both off unless switched on; the order and the folded cards are kept by this browser */
+var WIDE=ls('rhfind.wide',false)===true,ARR=ls('rhfind.arrange',false)===true,AORD=ls('rhfind.order',[]),FOLD=ls('rhfind.fold',[]),DRAG='';
+function lay(){$('widel').textContent='wide: '+(WIDE?'on':'off');$('arrl').textContent='arrange cards: '+(ARR?'on':'off');$('arrr').style.display=ARR?'':'none';document.body.classList.toggle('arr',ARR);
+ document.querySelectorAll('.card .ch').forEach(function(h){if(ARR)h.setAttribute('draggable','true');else h.removeAttribute('draggable')})}
+function order(){if(!ARR)return ORDER;var o=AORD.filter(function(k){return ORDER.indexOf(k)>=0});ORDER.forEach(function(k){if(o.indexOf(k)<0)o.push(k)});return o}
+function folds(){document.querySelectorAll('.card').forEach(function(c){var f=ARR&&FOLD.indexOf(c.id.slice(2))>=0;c.classList.toggle('fold',f);var b=c.querySelector('[data-a=fold]');if(b)b.innerHTML=f?'&#9656;':'&#9662;'})}
+function place(k,t,after){if(k===t)return;var o=order().slice();o.splice(o.indexOf(k),1);o.splice(o.indexOf(t)+(after?1:0),0,k);AORD=o;lss('rhfind.order',AORD);pack()}
+function step(k,d){var vis=order().filter(function(x){return $('c-'+x)}),i=vis.indexOf(k),j=i+d;if(i<0||j<0||j>=vis.length)return;place(k,vis[j],d>0)}
+$('widel').onclick=function(e){e.preventDefault();WIDE=!WIDE;lss('rhfind.wide',WIDE);lay();pack()};
+$('arrl').onclick=function(e){e.preventDefault();ARR=!ARR;lss('rhfind.arrange',ARR);lay();pack()};
+$('arrr').onclick=function(e){e.preventDefault();AORD=[];FOLD=[];lss('rhfind.order',AORD);lss('rhfind.fold',FOLD);pack()};
+document.addEventListener('click',function(e){var b=e.target.closest&&e.target.closest('.arc [data-a]');if(!b||!ARR)return;e.preventDefault();var k=b.getAttribute('data-k'),a=b.getAttribute('data-a');
+ if(a==='up')step(k,-1);else if(a==='down')step(k,1);else{var i=FOLD.indexOf(k);if(i<0)FOLD.push(k);else FOLD.splice(i,1);lss('rhfind.fold',FOLD);folds();pack()}});
+document.addEventListener('dragstart',function(e){var h=e.target.closest&&e.target.closest('.ch');if(!h||!ARR)return;DRAG=h.parentNode.id.slice(2);try{e.dataTransfer.setData('text/plain',DRAG);e.dataTransfer.effectAllowed='move'}catch(x){}});
+document.addEventListener('dragover',function(e){var c=DRAG&&e.target.closest&&e.target.closest('.card');if(!c)return;e.preventDefault();document.querySelectorAll('.card.drop').forEach(function(x){if(x!==c)x.classList.remove('drop')});c.classList.add('drop')});
+document.addEventListener('drop',function(e){var c=DRAG&&e.target.closest&&e.target.closest('.card');document.querySelectorAll('.card.drop').forEach(function(x){x.classList.remove('drop')});if(!c)return;e.preventDefault();var r=c.getBoundingClientRect();place(DRAG,c.id.slice(2),e.clientY>r.top+r.height/2);DRAG=''});
+document.addEventListener('dragend',function(){DRAG='';document.querySelectorAll('.card.drop').forEach(function(x){x.classList.remove('drop')})});
+lay();
 /* how a result relates to what was searched */
 function terms(words){return termsW(words).map(function(e){return e.t})}
 function rq(t){return t.replace(/[.*+?^${}()|[\]\\]/g,'\\$&')}
@@ -1467,7 +1626,7 @@ function pills(x){return (x.state?'<span class="st '+stc(x.state)+'" title="stat
 function vn(x,sep){var v=x.vnote||'';return v?(sep?' &middot; ':'')+'<span class="vn'+(/your release|should already be in it|so already in/.test(v)?' yes':/later than|so not yet in/.test(v)?' no':/no fix version|check which update/.test(v)?' warn':'')+'">'+E(v)+'</span>':''}
 function star(k,i){var x=ITEMS[k][i];if(!x.url)return '';var on=!!SAVED[x.url];return '<button class="star'+(on?' on':'')+'" data-s="'+k+':'+i+'" title="'+(on?'saved; press to take it off your list':'save for later')+'">'+(on?'★':'☆')+'</button>'}
 function chips(ids){return (ids||[]).map(function(x){return '<button class="chip k-'+x.kind+'" data-q="'+E(x.id)+'" title="search for this">'+E(x.id)+'</button>'}).join('')}
-function card(k){return '<div class="card" id="c-'+k+'"><div class="ch"><b>'+E(S[k])+'</b><span class="dim" id="h-'+k+'">searching...</span></div><div id="b-'+k+'"></div></div>'}
+function card(k){return '<div class="card" id="c-'+k+'"><div class="ch"'+(ARR?' draggable="true"':'')+'><b>'+E(S[k])+'</b><span class="arc"><span class="grip" title="drag to move">&#10303;</span><button type="button" data-a="up" data-k="'+k+'" title="move earlier">&#8593;</button><button type="button" data-a="down" data-k="'+k+'" title="move later">&#8595;</button><button type="button" data-a="fold" data-k="'+k+'" title="fold or unfold">&#9662;</button></span><span class="dim" id="h-'+k+'">searching...</span></div><div id="b-'+k+'"></div></div>'}
 function row(k,x,i,words,hide){var m=match(x,words);x._m=m;
  return '<div class="it'+(hide?' hid':'')+'"><div class="t"><span class="rt">'+(x.related?'<a href="#" class="relbtn" data-r="'+E(x.related)+'" title="show what it links to">links</a><span class="dot"> &middot; </span>':'')+'<a href="#" class="cp" data-c="'+k+':'+i+'" title="copy the title and the link, to paste into a case">copy</a></span>'+star(k,i)+'<a target="_blank" rel="noopener" href="'+E(x.url)+'">'+hl(x.title,words)+'</a></div>'+
   '<div class="m">'+(m.tag?'<span class="mt '+m.c+'" title="how much of what was searched this result contains">'+m.tag+'</span>':'')+pills(x)+E(x.meta||'')+vn(x,!!x.meta)+'</div>'+
@@ -1490,10 +1649,10 @@ function found(){var f=$('found');if(!f)return;var a=[],b=[],c=[];ON.forEach(fun
   else c.push('<button class="fchip'+(s.why==='failed'?' err':'')+'" data-j="q-'+k+'" title="why: see the bottom of the page">'+nm+' <i>'+E(s.why)+'</i></button>')});
  f.innerHTML='<span class="lab">Found</span>'+a.concat(b,c).join('')}
 /* cards stack in columns of their own height, so a short card leaves no hole beside a long one */
-function ncols(w,n){var pad=parseFloat(getComputedStyle(w).paddingLeft)||0;return Math.max(1,Math.min(n,Math.floor((w.clientWidth-2*pad+14)/444)))}
-function pack(){var w=$('main').querySelector('.wrap');if(!w)return;var cards=ORDER.map(function(k){return $('c-'+k)}).filter(Boolean),n=ncols(w,cards.length),cols=[];w._n=n;
+function ncols(w,n){var pad=parseFloat(getComputedStyle(w).paddingLeft)||0;return Math.max(1,Math.min(n,Math.floor((w.clientWidth-2*pad+14)/(WIDE?344:444))))}
+function pack(){var w=$('main').querySelector('.wrap');if(!w)return;var cards=order().map(function(k){return $('c-'+k)}).filter(Boolean),n=ncols(w,cards.length),cols=[];w._n=n;
  cards.forEach(function(c){c.remove()});w.innerHTML='';for(var i=0;i<n;i++){var d=document.createElement('div');d.className='col';w.appendChild(d);cols.push(d)}
- cards.forEach(function(c){var to=cols[0];cols.forEach(function(d){if(d.offsetHeight<to.offsetHeight)to=d});to.appendChild(c)})}
+ cards.forEach(function(c){var to=cols[0];cols.forEach(function(d){if(d.offsetHeight<to.offsetHeight)to=d});to.appendChild(c)});folds()}
 window.addEventListener('resize',function(){var w=$('main').querySelector('.wrap');if(w&&ncols(w,w.querySelectorAll('.card').length)!==w._n)pack()});
 function keyOf(k,x){var t=String(x.title||'');return k==='jira'||k==='bugzilla'?t.split(':')[0]:(/RH[SBE]A-\d{4}:\d+|CVE-\d{4}-\d+/.exec(t)||[''])[0]}
 function best(k){if(MODE==='plain'){BEST={};$('best').innerHTML='';return}BEST[k]=ITEMS[k].slice(0,3).map(function(x,i){return {k:k,i:i,x:x,m:x._m||{s:0}}}).filter(function(e){return e.m.s>=1.5&&e.m.run&&(k!=='docs'||e.m.seq!==false)}).sort(function(a,b){return b.m.s-a.m.s||a.i-b.i}).slice(0,k==='knowledge'?2:1);
@@ -1527,7 +1686,7 @@ function how(j){var q1=$('sq1');if(!q1)return;
  if(j.how&&!q1.getAttribute('data-h')){var p=j.how.split('  ('),sent=p[0];q1.setAttribute('data-h','1');q1.textContent=sent;q1.title='sent to the sites: '+(p[1]||'').replace(/\)$/,'');
   if(sent!==SEARCHED){$('sq2').textContent='from the line “'+(SEARCHED.length>62?SEARCHED.slice(0,62)+'…':SEARCHED)+'”';$('sq2').title=SEARCHED+'   (dates, host names, addresses and ids taken out)'}}
  if(j.read&&!$('readl').textContent)$('readl').textContent='read '+j.read.replace(/^Read /,'').replace(/\.$/,'')}
-function ask(k,page){var t0=Date.now();return fetch('api/search?'+new URLSearchParams({src:k,q:Q,product:product,exact:$('exact').checked?'1':'',sort:$('newest').checked?'new':'',ver:$('ver').value,page:page,mode:MODE})).then(function(r){return r.json()}).then(function(j){
+function ask(k,page){var t0=Date.now();return fetch('api/search?'+new URLSearchParams({src:k,q:Q,product:product,exact:$('exact').checked?'1':'',sort:$('newest').checked?'new':'',since:$('since').value,status:$('bstat').value,ver:$('ver').value,page:page,mode:MODE})).then(function(r){return r.json()}).then(function(j){
    if(page===0&&!SAID&&!j.error){SAID=1;said(j)}if(page===0&&!j.error)how(j);fill(k,j,Date.now()-t0,page>0)}).catch(function(){fill(k,{error:'rhfind did not answer; is it still running?'},0,page>0)})}
 function cveish(q){return /CVE-\d{4}|RH[SBE]A-\d{4}|secur|vulnerab|exploit|\bflaws?\b|attack|injection|overflow/i.test(q)||q.trim().split(/\s+/).length<=2}
 function savedHits(){HITS={};$('sbadge').textContent='';fetch('api/search?'+new URLSearchParams({src:'saved',q:Q})).then(function(r){return r.json()}).then(function(j){(j.items||[]).forEach(function(x){HITS[x.url]=1});$('sbadge').textContent=(j.items||[]).length||''}).catch(function(){})}
@@ -1597,7 +1756,7 @@ $('tl').onclick=function(e){e.preventDefault();view('tl')};$('sl').onclick=funct
 if(PUB){$('kl').style.display='none';$('ql').style.display='none'}
 $('ql').onclick=function(e){e.preventDefault();if(!confirm('Stop rhfind? Start it again from the menu or with the rhfind command.'))return;fetch('api/quit',{method:'POST',headers:{'X-Rhfind':T}}).then(function(){document.body.innerHTML='<div class="hello"><p><b>rhfind has stopped.</b> You can close this tab. Start it again from your app menu, or with <code>rhfind</code> in a terminal.</p></div>'})};
 window.addEventListener('hashchange',function(){if(location.hash.indexOf('#q=')===0){var h=decodeURIComponent(location.hash.slice(3));if(h!==Q){$('q').value=h;grow();product='';run()}}});
-$('newest').onchange=function(){if(Q)run()};$('exact').onchange=function(){if(Q)run()};
+$('newest').onchange=function(){if(Q)run()};$('since').onchange=function(){if(Q)run()};$('bstat').onchange=function(){if(Q)run()};$('exact').onchange=function(){if(Q)run()};
 if(location.hash.indexOf('#q=')===0){$('q').value=decodeURIComponent(location.hash.slice(3));grow();run()}
 else{$('main').innerHTML='<div class="hello"><p><b>One search, every site.</b> It searches every site at the same time. <b>Best matches</b> at the top shows the closest result from each site; every result says how much of what you searched it contains, and its status in colour. An ID in a result (a bug key, an erratum, a CVE, an article number) is a button: press it to search for that. The star keeps a result in your <b>Saved</b> tab.</p><p>'+(PUB?'This copy runs on a shared server, so it shows each site\'s public results only and keeps no keys. Run your own copy on your machine to search signed in.':'Without keys you get each site\'s public results. Add your own under <b>Keys</b> to see what your account may see.')+' Search text is not stored, and it goes only to the sites being searched.</p>'+
  (ls('rhfind.recent.on',false)&&ls('rhfind.recent',[]).length?'<div class="sv" style="margin:18px 0"><b>Recent searches</b>'+recentList(8)+'</div>':'')+'</div>'}
@@ -1824,7 +1983,8 @@ class H(BaseHTTPRequestHandler):
             try:
                 ver = version_of(qs.get("q", ""), qs.get("ver", ""), qs.get("product", ""))
                 fn = PLAIN.get(qs["src"]) if qs.get("mode") == "plain" else None
-                out = (fn or SOURCES[qs["src"]][1])(q, qs.get("product", ""), bool(qs.get("exact")), {"sort": "new" if qs.get("sort") == "new" else "", "page": page, "ver": ver})
+                out = (fn or SOURCES[qs["src"]][1])(q, qs.get("product", ""), bool(qs.get("exact")), {"sort": "new" if qs.get("sort") == "new" else "", "page": page, "ver": ver,
+                                                                                         "days": DAYS.get(qs.get("since", ""), 0), "status": qs.get("status") if qs.get("status") in ("open", "fixed", "nofix") else ""})
                 out["version"] = ver
             except Exception as e:                              # one source failing must not take the page down
                 out = {"error": "%s failed here: %s" % (SOURCES[qs["src"]][0], str(e)[:120])}
