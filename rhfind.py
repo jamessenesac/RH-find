@@ -32,7 +32,7 @@ from itertools import zip_longest
 import argparse, base64, colorsys, hmac, json, os, re, secrets, sys, threading, time, urllib.error, urllib.parse, urllib.request, webbrowser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-VERSION = "1.7.1"
+VERSION = "1.11.0"
 UA = "rhfind/%s (a personal search helper; a few requests per search and source)" % VERSION
 CONF = os.environ.get("RHFIND_CONFIG") or os.path.join(os.path.expanduser("~"), ".config", "rhfind", "keys.json")
 HYDRA = "https://access.redhat.com/hydra/rest/search/kcs"           # the Customer Portal's own search, public results
@@ -60,7 +60,7 @@ KEYS = (("redhat_offline_token", "Red Hat offline token", "Knowledge, documentat
         ("jira_email", "Atlassian e-mail address", "The address of your Jira and Confluence account (needed together with the API token).", False),
         ("jira_token", "Atlassian API token", "Jira and Confluence search signed in as you. Create one at https://id.atlassian.com/manage-profile/security/api-tokens", True),
         ("bugzilla_key", "Bugzilla API key", "Bugzilla search signed in as you. Create one at https://bugzilla.redhat.com under Preferences, API Keys.", True),
-        ("github_token", "GitHub token", "Optional. Upstream searches GitHub for Pulp and Candlepin. Without a token GitHub allows 10 searches a minute (about 5 rhfind searches); with one, 30. A token with no scopes is enough: https://github.com/settings/tokens", True),
+        ("github_token", "GitHub token", "Optional for Upstream, which searches GitHub for Pulp, Candlepin, Foreman and Katello: without a token GitHub allows 10 searches a minute (about 3 rhfind searches); with one, 30. Needed for the Source code card, since GitHub's code search takes no anonymous requests. A token with no scopes is enough: https://github.com/settings/tokens", True),
         ("lightning_url", "Lightning address", "Not a key. The address of Lightning as your browser shows it, for example https://yourcompany.lightning.force.com. rhfind then gives you a link that searches your cases there, with your own Lightning sign-in. rhfind itself never reads a case.", False))
 LIGHTNING_SEARCH = "%s/_ui/search/ui/UnifiedSearchResults?searchType=2&str=%s"      # Salesforce's own search page; Lightning takes it over
 
@@ -202,16 +202,124 @@ def install_self():
     return 0
 
 
+_cool = {}                                               # host -> when it may be asked again (it said "slow down")
+_seen = threading.local()                                # the headers of this thread's last answer, for the key check
+COOL_MAX = 900
+
+
+def wait_of(headers, now=None):
+    """How long a site asked us to wait, in seconds, from its own answer: X-RateLimit-Delay (Red Hat), Retry-After
+    (seconds or a date), or the time its window resets (GitHub's X-RateLimit-Reset). 30 when it does not say."""
+    now = time.time() if now is None else now
+    for name in ("X-RateLimit-Delay", "Retry-After"):
+        v = (headers.get(name) or "").strip()
+        if not v:
+            continue
+        try:
+            return max(1, min(COOL_MAX, int(float(v))))
+        except ValueError:
+            try:
+                import email.utils
+                return max(1, min(COOL_MAX, int(email.utils.parsedate_to_datetime(v).timestamp() - now)))
+            except Exception:
+                pass
+    v = (headers.get("X-RateLimit-Reset") or "").strip()
+    if v.isdigit() and int(v) > now:
+        return max(1, min(COOL_MAX, int(int(v) - now) + 1))
+    return 30
+
+
+def slowed(url):
+    """Seconds until this address may be asked again, or 0."""
+    left = _cool.get(urllib.parse.urlparse(url).netloc, 0) - time.time()
+    return int(left) + 1 if left > 0 else 0
+
+
+def slow_note():
+    """One sentence naming the sites that asked rhfind to slow down, or ''."""
+    now = time.time()
+    left = sorted((h, int(t - now) + 1) for h, t in _cool.items() if t > now)
+    return " ".join("%s asked rhfind to slow down; it is asked again in %d s." % (h, n) for h, n in left)
+
+
 def http(url, headers=None, data=None, timeout=20):
+    """One request. A site that answers "slow down" (429; GitHub's 403 with no requests left; 503 with a wait) is
+    obeyed: a short wait is sat out and the request sent once more; a longer one is remembered, and until it has
+    passed that site is not asked at all (the answer is 429 with the reason, without a request)."""
+    host = urllib.parse.urlparse(url).netloc
     h = {"User-Agent": UA, "Accept": "application/json"}
     h.update(headers or {})
-    try:
-        with urllib.request.urlopen(urllib.request.Request(url, data=data, headers=h), timeout=timeout) as r:
-            return r.status, r.read(4_000_000)
-    except urllib.error.HTTPError as e:
-        return e.code, e.read(400)
-    except Exception as e:                              # no network, a timeout, a name that does not resolve
-        return 0, str(e)[:160].encode()
+    for attempt in (0, 1):
+        left = _cool.get(host, 0) - time.time()
+        if left > 0:
+            _seen.h = {}
+            return 429, ("%s asked rhfind to slow down; it is asked again in %d s" % (host, int(left) + 1)).encode()
+        try:
+            with urllib.request.urlopen(urllib.request.Request(url, data=data, headers=h), timeout=timeout) as r:
+                _seen.h = dict(r.headers.items())
+                return r.status, r.read(4_000_000)
+        except urllib.error.HTTPError as e:
+            eh = e.headers or {}
+            _seen.h = dict(eh.items()) if hasattr(eh, "items") else {}
+            limited = e.code == 429 or (e.code == 403 and (eh.get("X-RateLimit-Remaining") or "") == "0") or (e.code == 503 and eh.get("Retry-After"))
+            if limited:
+                wait = wait_of(eh)
+                if wait <= 5 and attempt == 0:
+                    time.sleep(wait)
+                    continue
+                _cool[host] = time.time() + wait
+                return 429, ("%s asked rhfind to slow down; it is asked again in %d s" % (host, wait)).encode()
+            return e.code, e.read(400)
+        except Exception as e:                              # no network, a timeout, a name that does not resolve
+            _seen.h = {}
+            return 0, str(e)[:160].encode()
+    return 429, b"asked to slow down"
+
+
+def key_health():
+    """Try each saved key once against its own site and say whether it works and what is known about when it runs out.
+    Four small requests at most; nothing is changed anywhere and no key is shown."""
+    k = keys()
+    out = {}
+    off = k.get("redhat_offline_token")
+    if off:
+        issued = ""
+        try:                                              # the token's own issue date (read here, not sent anywhere)
+            part = off.split(".")[1]
+            iat = json.loads(base64.urlsafe_b64decode(part + "=" * (-len(part) % 4))).get("iat")
+            issued = time.strftime("%Y-%m-%d", time.gmtime(int(iat))) if iat else ""
+        except Exception:
+            pass
+        code, raw = http(SSO, data=urllib.parse.urlencode({"grant_type": "refresh_token", "client_id": "rhsm-api", "refresh_token": off}).encode())
+        if code == 200:
+            out["redhat_offline_token"] = {"ok": True, "text": "works%s. It lapses after 30 days without use; searching signed in counts as use." % ((", created " + issued) if issued else "")}
+        else:
+            out["redhat_offline_token"] = {"ok": False, "text": ("Red Hat's sign-in is asking rhfind to slow down; check again later." if code == 429 else
+                                                                 "refused by Red Hat's sign-in (answer %s). It may have lapsed or been revoked: create a new one." % (code or "none"))}
+    auth = atlassian_auth()
+    if auth:
+        code, raw = http(JIRA + "/rest/api/3/myself", auth)
+        out["jira_token"] = {"ok": code == 200, "text": "works. Atlassian tokens run out on the date chosen when they were created (a year at most); that date is not readable from here." if code == 200 else
+                             "Atlassian is asking rhfind to slow down; check again later." if code == 429 else "refused by Atlassian (answer %s): check the e-mail address and the token." % (code or "none")}
+        out["jira_email"] = {"ok": code == 200, "text": "used together with the API token."}
+    elif k.get("jira_email") or k.get("jira_token"):
+        out["jira_token" if k.get("jira_token") else "jira_email"] = {"ok": False, "text": "not used: Jira and Confluence need both the e-mail address and the API token."}
+    if k.get("bugzilla_key"):
+        code, raw = http(BZ + "/rest/bug?limit=1&include_fields=id", {"Authorization": "Bearer " + k["bugzilla_key"]}, timeout=60)
+        out["bugzilla_key"] = {"ok": code == 200, "text": "works. Bugzilla keys last 12 months, and one not used for 30 days is switched off (you can switch it on again in Bugzilla's preferences)." if code == 200 else
+                               "Bugzilla is asking rhfind to slow down; check again later." if code == 429 else "refused by Bugzilla (answer %s): it may have run out or been switched off." % (code or "none")}
+    if k.get("github_token"):
+        code, raw = http(GITHUB + "/rate_limit", {"Accept": "application/vnd.github+json", "Authorization": "Bearer " + k["github_token"]})
+        hd = {a.lower(): b for a, b in (getattr(_seen, "h", {}) or {}).items()}
+        exp = (hd.get("github-authentication-token-expiration") or "")[:10]
+        lim = ""
+        try:
+            lim = str(((json.loads(raw).get("resources") or {}).get("search") or {}).get("limit") or "")
+        except Exception:
+            pass
+        out["github_token"] = {"ok": code == 200, "text": ("works%s%s." % ((", %s searches a minute" % lim) if lim else "", (", runs out on " + exp) if exp else ", with no end date set")) if code == 200 else
+                               "GitHub is asking rhfind to slow down; check again later." if code == 429 else "refused by GitHub (answer %s): it may have run out." % (code or "none")}
+    return out
 
 
 STOP_WORDS = set("the a an and or of to in on for with from by at is are was were be been not no this that it its as error errors failed failure fail warning info debug "
@@ -304,11 +412,15 @@ def clean(q):
     q = " ".join(q.split())
     if ID_CVE.fullmatch(q) or ID_ERR.fullmatch(q) or ID_JIRA.fullmatch(q) or re.fullmatch(r"\d{5,9}", q):
         return q
-    q = re.sub(r"^\d*:?\s*[A-Z][a-z]{2}\s+\d{1,2} \d\d:\d\d:\d\d \S+ ", "", q)                       # "Dec  1 02:00:09 host "
+    q = re.sub(r"^\d*:?\s*[A-Z][a-z]{2}\s+\d{1,2} \d\d:\d\d:\d\d(?:[.,]\d+)? \S+ ", "", q)           # "Dec  1 02:00:09 host ", "Apr 06 08:57:19.284443 host "
     q = re.sub(r"^\d{1,6}:(?=\d{4}-)", "", q)                                                           # "937:" a grep line number
     q = re.sub(r"^[IWEF]\d{4}\s+\d\d:\d\d:\d\d\.\d+\s+\d+\s+[\w./-]+:\d+\]\s*", "", q)                       # klog "E1212 10:00:00.123456 1 file.go:12]"
     q = re.sub(r"^[DIWEF], \[[^\]]{6,60}\]\s+[A-Z]+\s+--\s*:?", " ", q)                                  # Ruby logger "E, [date #pid] ERROR -- :"
-    q = re.sub(r"\b\d{4}-\d\d-\d\d(?:[T ]\d\d:\d\d(?::\d\d(?:[.,]\d+)?)?(?:Z|\s?[+-]\d\d:?\d\d)?(?:\s+(?:UTC|GMT|[A-Z][SD]T|CES?T|IST|JST|AES?T))?)?\b", " ", q)  # dates, times, zones
+    q = re.sub(r"\b\d{4}-\d\d-\d\d(?:[T ]\d\d:\d\d(?::\d\d(?:[.,]\d+)?)?(?:Z|\s?[+-]\d\d(?::?\d\d)?(?!\d))?(?:\s+(?:UTC|GMT|[A-Z][SD]T|CES?T|IST|JST|AES?T))?)?(?![\w])", " ", q)  # dates, times, zones
+    q = re.sub(r"(?:\b(?:Mon|Tue|Wed|Thu|Fri|Sat|Sun)\s+)?\b(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)\s+\d{1,2}\s+\d\d:\d\d:\d\d(?:[.,]\d+)?(?:\s+(?:19|20)\d\d\b)?", " ", q)   # "Fri May 22 07:50:42 2020"
+    q = re.sub(r"(?<![\w:.])\d{1,2}:\d\d:\d\d(?:[.,]\d{1,9})?(?!\w|:\d)\s*:?", " ", q)             # a time of day alone: "17:09:11,677", "16:28:01.541:"
+    q = re.sub(r"^\s*[+-]\d\d(?::?\d\d)?\s+(?=[A-Z\[(])", "", q)                                    # a time zone left at the start: "+02 ERROR"
+    q = re.sub(r"^\s*\d{1,7}\s+(?=(?:ERROR|ERR|WARN|WARNING|INFO|DEBUG|NOTICE|CRITICAL|FATAL|TRACE)\b|\[|\()", "", q)   # a process number left at the start: "7 ERROR nova..."
     q = re.sub(r"\[\s*(?:ERROR|ERR|WARN|WARNING|INFO|DEBUG|NOTICE|CRITICAL|FATAL)\s*\]|\[\s*(?:root|configure|main|pre|post|pre_migrations|post_migrations)\s*\]", " ", q)  # installer log tags
     q = re.sub(r"https?://\S+", " ", q)                                                                 # web addresses
     q = re.sub(r"[\w.+-]+@[\w-]+\.[\w.-]+", " ", q)                                                     # e-mail addresses
@@ -447,6 +559,57 @@ def spec_of(text, exact=False):
     return {"text": text, "phrases": [p for p in phrases if p], "words": words, "minus": minus, "id": False, "said": said, "typed": plain(rest).split()}
 
 
+FEW = 3                                                      # words in the last, shortest try
+FILLER = set("what why how when where which who does doesn't doesnt did isn't isnt aren't arent can could would should will shall may might must "
+             "there here they them their we us our you your i me my he she his her its it's thats that's this these those then than so just also "
+             "very really quite seems seem seemed looks look like think thought know wonder wondering weird strange odd interesting new old named "
+             "called mention mentions mentioned say says said anyone someone something anything thing things way ways idea ideas intention behind "
+             "about into onto over under again still even only some any all each every other another same such much many more most "
+             "true false yes ok okay please thanks hi hello get gets got getting use used using want need needs make makes "
+             "satellite rhel red hat linux enterprise server servers system systems customer customers issue issues problem problems "
+             "upgrade upgraded upgrading update updated updating take takes taking took hour hours minute minutes day days time times "
+             "long slow slowly fast help working works work worked run runs ran after before since now today yesterday "
+             "suitable possible able unable show shows shown showing even though".split())   # product names and words every case has
+
+
+COMPONENTS = set("capsule capsules postgresql postgres pulp pulpcore candlepin dynflow sidekiq puppet puppetserver foreman foreman-proxy "
+                 "smart-proxy katello hammer errata erratum repository repositories repo repos sync publish promote manifest subscription "
+                 "subscriptions registration ansible rex remote-execution provisioning kickstart pxe dhcp dns tftp certificate certificates "
+                 "ssl tls httpd apache redis valkey qpid qpidd goferd rhsm subscription-manager insights leapp tomcat ldap kerberos sssd idm "
+                 "openscap virt-who libvirt vmware ovirt bootdisk discovery iop advisor inventory webhook webhooks cdn proxy foremanctl "
+                 "satellite-maintain foreman-maintain satellite-installer foreman-installer selinux firewalld podman container containers "
+                 "dnf yum module modulestream modulestreams kernel memory oom disk inode".split())   # names of parts, not adjectives
+ERR_OBJECT = re.compile(r"(?i)(?:provider for|could not find|couldn'?t find|unable to find|not find|no such|cannot find|can'?t find|failed to (?:start|load|connect to)|unknown)\s+(?:a |an |the )?['\"`]?([A-Za-z][\w.-]{2,})")
+
+
+def few_words(q, n=FEW):
+    """The n words that most likely name the topic of a long text, in their order: names with an underscore or a
+    capital inside and file names first, then words the text repeats, then long words. Filler, common words and
+    bare numbers are left out."""
+    low = q.lower()
+    objects = {m.lower().strip(".-'\"") for m in ERR_OBJECT.findall(q)}   # what an error says is missing or failing
+    toks = re.findall(r"[A-Za-z][\w.-]*[A-Za-z0-9]", re.sub(r"(?:/[\w.+-]+)+/([\w.+-]+)", r"\1", q))
+    seen, cand = set(), []
+    for w in toks:
+        w = w.strip(".-")
+        lw = w.lower()
+        if lw in seen or lw in STOP_WORDS or lw in FILLER or len(lw) < 3 or re.sub(r"\.[a-z0-9]{1,5}$", "", lw) in seen:
+            continue                                         # a file name whose name part is already a word adds nothing
+        seen.add(lw)
+        if "_" in w or any(ch.isupper() for ch in w[1:]) or re.search(r"\.[a-z0-9]{1,5}$", lw):
+            score = 5                                        # an exception, option or file name names the problem best
+        else:
+            score = 3 if len(w) >= 8 else (2 if len(w) >= 5 else 1)
+        score += 2 * (len(re.findall(r"(?<![\w])%s(?![\w])" % re.escape(lw), low)) - 1)
+        if lw in COMPONENTS:
+            score += 3
+        if lw in objects:
+            score += 3
+        cand.append((score, len(cand), w))
+    best = sorted(cand, key=lambda x: (-x[0], x[1]))[:n]
+    return " ".join(w for _, _, w in sorted(best, key=lambda x: x[1]))
+
+
 def forms(q, exact, cut=True):
     """The searches to try, in order. An ID or a short text is searched as it is. A long pasted line is too specific to
     match anything whole, so its core goes first and its distinctive words are the next try. Short names that were
@@ -473,6 +636,9 @@ def forms(q, exact, cut=True):
         out.append(s)
         if s.get("said"):
             out.append(dict(s, words=s["typed"], said=[], asis=True))
+    few = few_words(q)                                       # the last try: a site that needs every word finds nothing for a long text
+    if len(few.split()) >= 2 and len(plain(q).split()) > FEW + 1 and not any(sorted(few.lower().split()) == sorted(w.lower() for w in x["phrases"] + x["words"]) for x in out):
+        out.append(dict(spec_of(few), why="few"))
     return out
 
 
@@ -510,10 +676,59 @@ def together(*calls):
     return out
 
 
+def topic_words(fewf):
+    return [w.lower().strip('"') for w in fewf["words"] + fewf["phrases"]]
+
+
+def has_word(w, text):
+    return w in text or (UP_NAMES.get(w) or "\0") in text
+
+
+def title_hits(x, fewf):
+    """How many topic words an answer's title holds."""
+    t = str(x.get("title") or "").lower()
+    return sum(1 for w in topic_words(fewf) if has_word(w, t))
+
+
+def weak(items, fewf):
+    """True when none of the first three answers mentions every topic word in its title or the lines shown under it
+    (the full text is not counted: a long article mentions almost anything); Red Hat's command names also count in
+    their upstream form."""
+    ws = topic_words(fewf)
+    need = len(ws)
+    for x in items[:3]:
+        text = " ".join(str(x.get(k) or "") for k in ("title", "snippet")).lower()
+        if sum(1 for w in ws if has_word(w, text)) >= need:
+            return False
+    return True
+
+
+NAME_COMMON = set("error errors failed failure exception warning fatal info debug traceback http https status code true false none null".split())
+
+
+def line_names(line):
+    """The words of a line that name something: with _ . :: or - inside, an inner capital, or ending in Error or
+    Exception; a dotted name also counts by its last part. Lower case."""
+    out = []
+    for w in re.findall(r"[A-Za-z_][\w.:/-]*\w", re.sub(r"https?://\S+", " ", line)):
+        w = w.strip(".:/-")
+        parts = [w] + [p for p in re.split(r"[.:/]+", w) if p != w]
+        for p in parts:
+            lp = p.lower()
+            if len(lp) < 4 or lp in NAME_COMMON or lp in out:
+                continue
+            if ("_" in p or re.search(r"[a-z][A-Z]", p) or (re.search(r"(?:Error|Exception|Failure|Fault)$", p) and len(p) > 9) or (re.search(r"[a-z]-[a-z]", p) and len(p) >= 6)
+                    or (p is not w and "." in w and re.search(r"[a-z]{3}", p) and p == parts[-1] and len(p) >= 6)):
+                out.append(lp)
+    return out
+
+
 _inflight, _flight_lock = {}, threading.Lock()
+FUSE_K = 60                                                  # reciprocal rank fusion's usual constant
+FUSE_MAX = 6                                                 # searches merged at most, per card
 
 
-def laddered(name, fn, uses_product=True, whole=False):
+def laddered(name, fn, uses_product=True, whole=False, fuse=False, names=False):
     """Run one source: the first form of the text; if that finds nothing, the second; if a product filter leaves
     nothing, once more without it. Answers are remembered for ten minutes, so going back does not ask the site again,
     and a question already being asked is waited for, not asked twice. With whole, a message that the "error: ..." rule
@@ -542,6 +757,10 @@ def laddered(name, fn, uses_product=True, whole=False):
                 ev.set()
 
     def ask(q, product, exact, opts, key):
+        if fuse and not exact and opts["sort"] != "new":
+            r = fused(q, product, opts, key)
+            if r is not None:
+                return r
         a, w = forms(q, exact), forms(q, exact, False)
         if not whole or exact or a[0]["why"] != "message" or shown(a[0]) == shown(w[0]):
             return ladder(q, product, exact, opts, key, True)
@@ -564,6 +783,62 @@ def laddered(name, fn, uses_product=True, whole=False):
                      words=rw.get("words", []) + [x for x in rc.get("words", []) if x not in rw.get("words", [])], products=rw.get("products") or rc.get("products") or [],
                      note=" ".join(x for i, x in enumerate([rw.get("note", ""), rc.get("note", "")]) if x and x not in [rw.get("note", ""), rc.get("note", "")][:i]),
                      how="%s  (the whole message, and its last part: %s)" % (shown(w[0]), shown(a[0])))
+        _cache[key] = (time.time(), dict(r))
+        return r
+
+    def fused(q, product, opts, key, noted=""):
+        """Every form of the text is searched at once (the message, the same without names, its distinctive words, the
+        few topic words) and the answers are merged by rank: what several searches agree on, or one search puts
+        first, leads. None when there is only one form: the ladder handles that."""
+        fs, seen = [], set()
+        for f in forms(q, False, True) + forms(q, False, False):
+            if f.get("id"):
+                return None
+            if shown(f) and shown(f).lower() not in seen:
+                seen.add(shown(f).lower()); fs.append(f)
+        fs = fs[:FUSE_MAX]
+        if len(fs) < 2:
+            return None
+        rs = together(*[(lambda f=f: fn(f, product, opts)) for f in fs])
+        good = [(f, r) for f, r in zip(fs, rs) if "error" not in r]
+        if not good:
+            return rs[0]
+        before = set()
+        for p in range(opts["page"]):
+            prev = _cache.get(key[:5] + (p,) + key[6:])
+            before |= {x.get("url") for x in (prev[1].get("items") or [])} if prev else set()
+        score, first, item = {}, {}, {}
+        for n, (f, r) in enumerate(good):
+            for i, x in enumerate(r.get("items") or [], 1):
+                u = x.get("url")
+                if u in before:
+                    continue
+                score[u] = score.get(u, 0.0) + 1.0 / (FUSE_K + i)
+                if u not in item:
+                    item[u], first[u] = x, (i, n)
+                elif i < first[u][0]:
+                    first[u] = (i, first[u][1])
+        order = sorted(score, key=lambda u: (-score[u], first[u]))
+        ns = line_names(q) if names and opts["page"] == 0 else []
+        if ns:                                               # on the first page the first answer stays; below it, what mentions a name from the line (a program, a class, a file) goes before what only shares common words
+            says = lambda u: any(n in " ".join(str(item[u].get(k) or "") for k in ("title", "snippet", "text")).lower() for n in ns)
+            order = order[:1] + sorted(order[1:ROWS], key=lambda u: not says(u)) + order[ROWS:]
+        if not order and product and uses_product and opts["page"] == 0 and not noted:
+            return fused(q, "", opts, key, "Nothing for %s, so this is every product." % product)
+        base = good[0][1]
+        used = [f for f, r in good if r.get("items")]
+        words = []
+        for f in used:
+            words += [w for w in f["phrases"] + f["words"] if w not in words]
+        notes = [noted] + [n for i, n in enumerate([r.get("note") or "" for _, r in good]) if n and n not in [r.get("note") or "" for _, r in good][:i]]
+        if not order and opts["page"] == 0:
+            notes.append("Nothing found. Try fewer words, or the two or three that name the problem.")
+        r = dict(base, items=[item[u] for u in order[:ROWS]], total=max(r.get("total") or 0 for _, r in good), has_more=any(r.get("has_more") for _, r in good) or len(order) > ROWS,
+                 products=next((r["products"] for _, r in good if r.get("products")), []), note=" ".join(n for n in notes if n), words=words,
+                 how="%s  (%d searches merged by rank: %s)" % (shown(fs[0]), len(good), " | ".join(shown(f) for f, _ in good)),
+                 read=("Read " + ", ".join(fs[0]["said"]) + ".") if fs[0].get("said") else "")
+        if len(_cache) > 300:
+            _cache.clear()
         _cache[key] = (time.time(), dict(r))
         return r
 
@@ -594,14 +869,31 @@ def laddered(name, fn, uses_product=True, whole=False):
             r2 = fn(alt, product, opts)
             if r2.get("items") or "error" in r:
                 r, used = r2, alt
+        fewf = next((x for x in f if x.get("why") == "few"), None)
+        if fewf and used is not fewf and "error" not in r and r.get("items") and opts["page"] == 0 and weak(r["items"], fewf):
+            r2 = fn(fewf, product, opts)                     # the first answers miss the topic: the topic words too, first
+            if "error" not in r2 and r2.get("items") and not weak(r2["items"], fewf):
+                mine, seen = [], set()
+                for pair in zip_longest(r2["items"], r["items"]):   # turn by turn, so a good first answer stays near the top
+                    for x in pair:
+                        if x and x.get("url") not in seen:
+                            seen.add(x.get("url")); mine.append(x)
+                first = {x.get("url") for x in r["items"]}
+                mine.sort(key=lambda x: (-title_hits(x, fewf), x.get("url") not in first))   # most topic words in the title first; on a tie the first search's answer
+                r = dict(r, items=mine[:max(len(r["items"]), len(r2["items"]))], has_more=r.get("has_more") or r2.get("has_more"))
+                used = dict(used, words=used["words"] + [w for w in fewf["words"] if w not in used["words"]])
+                notes.append("The first results did not mention all of %s, so results for those words are mixed in, turn by turn." % " ".join(fewf["words"]))
+            elif "error" not in r2:
+                notes.append("The first results did not mention all of %s; a search for only those words found nothing better, so these may not fit." % " ".join(fewf["words"]))
         how = ""
         if used["why"] == "both":
             how = "the error message, and the same without names and numbers"
         elif used["why"] == "message":
             how = "the error message"
-        if used["why"] in ("generic", "distinctive"):
+        if used["why"] in ("generic", "distinctive", "few"):
             notes.append("Searched for %s: %s" % ({"message": "the error message", "generic": "the message without names and numbers, because the whole message matched nothing here",
-                                                     "distinctive": "its distinctive words, because the message matched nothing here"}[used["why"]], shown(used)))
+                                                     "distinctive": "its distinctive words, because the message matched nothing here",
+                                                     "few": "only %d topic words, because the longer searches found nothing here; check that they fit" % FEW}[used["why"]], shown(used)))
         if used.get("asis"):
             notes.append("Nothing for the long forms, so the short names as typed.")
         read = ("Read " + ", ".join(used["said"]) + ".") if used.get("said") and not used.get("asis") else ""
@@ -1066,6 +1358,9 @@ def suggest(q, product, exact, opts):
     if v:
         body["version"] = mine_of(v)
     r = portal(f, [], "", opts, "Red Hat's suggestions", body=body)
+    if "error" in r:                                      # this matcher has no published interface: it may change or go quiet without notice
+        return {"items": [], "total": 0, "auth": "public results", "has_more": False, "words": words,
+                "unavailable": "Red Hat's matcher is not answering right now. The other cards are not affected."}
     if "error" not in r:
         told = " and ".join(x for x in (prod, ("release " + mine_of(v)) if v else "") if x)
         r["note"] = " ".join(x for x in ("Red Hat's own matcher, given the text%s. Its order is Red Hat's." % ((", " + told) if told else "; type a release or narrow by product to tell it more"), r.get("note")) if x)
@@ -1251,15 +1546,76 @@ def bugzilla(s, product, opts):
 
 
 REDMINE = "https://projects.theforeman.org"
+UP_NAMES = {"satellitectl": "foremanctl", "satellite-maintain": "foreman-maintain", "satellite-installer": "foreman-installer",
+            "satellite-change-hostname": "katello-change-hostname", "satellite-clone": "foreman-maintain"}   # Red Hat's command names, upstream
+
+
+def up_names(words):
+    """Red Hat's command names as the upstream projects call them; answers (words, what was swapped)."""
+    out, swapped = [], []
+    for w in words:
+        u = UP_NAMES.get(w.lower().strip('"'))
+        if u:
+            swapped.append("%s → %s" % (w.strip('"'), u))
+            w = u
+        out.append(w)
+    return out, swapped
 GITHUB = "https://api.github.com"
-GH_SCOPE = "org:pulp repo:candlepin/candlepin"                   # Pulp tracks issues on GitHub; Candlepin has pull requests only
-UP_RM, UP_GH = 5, 3                                             # per page: Foreman/Katello issues, then Pulp/Candlepin
+GH_SCOPE = "(org:pulp OR repo:candlepin/candlepin)"                   # Pulp tracks issues on GitHub; Candlepin has pull requests only
+GH_FOREMAN = "(org:theforeman OR org:Katello)"                       # Foreman's and Katello's pull requests, and foremanctl (Satellite 6.20's installer), which tracks issues on GitHub
+GH_KIND = "(is:issue OR is:pull-request)"                       # GitHub refuses a signed-in issue search without one of these
+UP_RM, UP_GH, UP_FM = 5, 3, 3                                   # per page: Redmine issues, Pulp/Candlepin, Foreman/Katello on GitHub
+
+
+def gh_issues(words, minus, scope, label, per, page, opts, since_q, ghk):
+    """One GitHub issue and pull request search in one scope: every word in the title first, then titles and
+    descriptions. Answers (items, more, note)."""
+    words = [w for w in words if not re.fullmatch(r"\d{1,2}", w)] or words   # GitHub matches a bare small number with issue numbers
+    q = " ".join(words + ["NOT " + m for m in minus] + [scope, GH_KIND] + since_q)
+    p = {"q": q, "per_page": per, "page": page + 1, "advanced_search": "true"}   # advanced search: spaces mean AND, so scopes are grouped with OR
+    if opts["sort"] == "new":
+        p.update(sort="updated", order="desc")
+    h = {"Accept": "application/vnd.github+json", **({"Authorization": "Bearer " + ghk} if ghk else {})}
+    tier = "" if opts.get("plain") else "every word is in the title"
+    tq = q if opts.get("plain") else q + " in:title"
+    code, raw = http(GITHUB + "/search/issues?" + urllib.parse.urlencode(dict(p, q=tq)), h)
+    bad = False
+    if ghk and code == 401:                                  # a refused token: once more without it
+        bad, h = True, {"Accept": "application/vnd.github+json"}
+        code, raw = http(GITHUB + "/search/issues?" + urllib.parse.urlencode(dict(p, q=tq)), h)
+    try:
+        if code == 200 and not json.loads(raw).get("items") and page == 0 and not opts.get("plain"):    # nothing in titles: titles and descriptions
+            code, raw = http(GITHUB + "/search/issues?" + urllib.parse.urlencode(p), h)
+            tier = ""
+    except ValueError:
+        pass
+    if code in (401, 403, 429):
+        return [], False, ("GitHub refused the token under Keys, and without it allows 10 searches a minute; %s were skipped." % label if bad else
+                           "GitHub allows %s searches a minute%s; %s were skipped this time." % ((30, "") if ghk else (10, " without a token (add one under Keys for 30)")) + (label,))
+    if code != 200:
+        return [], False, "GitHub answered %s, so %s are missing." % (code or raw.decode("utf-8", "replace")[:60], label)
+    try:
+        j = json.loads(raw)
+    except ValueError:
+        j = {}
+    out = []
+    for i in j.get("items") or []:
+        repo = "/".join(str(i.get("repository_url") or "").split("/")[-2:])
+        ms = (i.get("milestone") or {}).get("title") or ""
+        out.append({"title": "%s#%s: %s" % (repo, i.get("number"), i.get("title") or ""), "url": i.get("html_url") or "",
+                    "snippet": " ".join(str(i.get("body") or "").split())[:240], "text": " ".join(str(i.get("body") or "").split())[:2000],
+                    "state": ("pull request " if i.get("pull_request") else "issue ") + ("merged" if (i.get("pull_request") or {}).get("merged_at") else str(i.get("state") or "")),
+                    "meta": " · ".join(x for x in (repo, ("milestone " + ms) if ms else "", "updated " + str(i.get("updated_at") or "")[:10], tier) if x)})
+    return out, int(j.get("total_count") or 0) > (page + 1) * per, ("GitHub refused the token under Keys; these are public results." if bad else "")
 
 
 def upstream(s, product, opts):
     """The open-source projects behind Satellite, searched anonymously: Foreman, Katello and their plugins on the
-    Foreman project's Redmine (issues with every word in the title first, then the full-text search), and Pulp and
-    Candlepin on GitHub."""
+    Foreman project's Redmine (issues with every word in the title first, then the full-text search), Pulp and
+    Candlepin on GitHub, and Foreman's and Katello's GitHub (pull requests, and foremanctl's issues)."""
+    sw, swapped = up_names(s["words"])
+    sp = [" ".join(up_names(p.split())[0]) for p in s["phrases"]]
+    s = dict(s, words=sw, phrases=sp)
     words = [w for w in s["words"]] + ['"%s"' % p for p in s["phrases"]]
     plainq = " ".join(s["words"] + s["phrases"])
     minus = [m.lower() for m in s["minus"]]
@@ -1308,49 +1664,15 @@ def upstream(s, product, opts):
     since = since_of(opts)
     dated = lambda x: not since or (re.search(r"updated (\d{4}-\d\d-\d\d)", x.get("meta", "")) or [0, "9999"])[1] >= since   # Redmine's full-text search takes no date
     rm = [x for x in rm if not any(mm in x["title"].lower() for mm in minus) and dated(x)][page * UP_RM:need]
-    gh, gh_more = [], False
-    q = " ".join(words + ["NOT " + m for m in s["minus"]] + [GH_SCOPE] + (["updated:>=" + since_of(opts)] if since_of(opts) else []))
-    p = {"q": q, "per_page": UP_GH, "page": page + 1}
-    if opts["sort"] == "new":
-        p.update(sort="updated", order="desc")
-    gh_tier = "every word is in the title"
+    since_q = ["updated:>=" + since_of(opts)] if since_of(opts) else []
     ghk = keys()["github_token"]
-    gh_h = {"Accept": "application/vnd.github+json", **({"Authorization": "Bearer " + ghk} if ghk else {})}
-    tq = q if opts.get("plain") else q + " in:title"
-    gh_tier = "" if opts.get("plain") else gh_tier
-    code, raw = http(GITHUB + "/search/issues?" + urllib.parse.urlencode(dict(p, q=tq)), gh_h)
-    if ghk and code == 401:                                  # a refused token: once more without it
-        bad, gh_h = True, {"Accept": "application/vnd.github+json"}
-        code, raw = http(GITHUB + "/search/issues?" + urllib.parse.urlencode(dict(p, q=tq)), gh_h)
-    else:
-        bad = False
-    try:
-        if code == 200 and not json.loads(raw).get("items") and page == 0 and not opts.get("plain"):    # nothing in titles: titles and descriptions
-            code, raw = http(GITHUB + "/search/issues?" + urllib.parse.urlencode(p), gh_h)
-            gh_tier = ""
-    except ValueError:
-        pass
-    if bad and code == 200:
-        notes.append("GitHub refused the token under Keys; these are public results.")
-    if code == 200:
-        try:
-            j = json.loads(raw)
-        except ValueError:
-            j = {}
-        for i in j.get("items") or []:
-            repo = "/".join(str(i.get("repository_url") or "").split("/")[-2:])
-            ms = (i.get("milestone") or {}).get("title") or ""
-            gh.append({"title": "%s#%s: %s" % (repo, i.get("number"), i.get("title") or ""), "url": i.get("html_url") or "",
-                       "snippet": " ".join(str(i.get("body") or "").split())[:240], "text": " ".join(str(i.get("body") or "").split())[:2000],
-                       "state": ("pull request " if i.get("pull_request") else "issue ") + ("merged" if (i.get("pull_request") or {}).get("merged_at") else str(i.get("state") or "")),
-                       "meta": " · ".join(x for x in (repo, ("milestone " + ms) if ms else "",
-                                                        "updated " + str(i.get("updated_at") or "")[:10], gh_tier) if x)})
-        gh_more = int(j.get("total_count") or 0) > (page + 1) * UP_GH
-    elif code in (401, 403, 429):
-        notes.append("GitHub refused the token under Keys, and without it allows 10 searches a minute; Pulp and Candlepin were skipped." if bad else
-                     "GitHub allows %s searches a minute%s; Pulp and Candlepin were skipped this time." % ((30, "") if ghk else (10, " without a token (add one under Keys for 30)")))
-    else:
-        notes.append("GitHub answered %s, so Pulp and Candlepin are missing." % (code or raw.decode("utf-8", "replace")[:60]))
+    (gh, gh_more, gh_n), (fm, fm_more, fm_n) = together(
+        lambda: gh_issues(words, s["minus"], GH_SCOPE, "Pulp and Candlepin", UP_GH, page, opts, since_q, ghk),
+        lambda: gh_issues(words, s["minus"], GH_FOREMAN, "Foreman and Katello on GitHub", UP_FM, page, opts, since_q, ghk))
+    notes += [n for n in (gh_n, fm_n) if n and n not in notes]
+    gh = fm + gh
+    gh_more = gh_more or fm_more
+    code = 200 if (gh or not (gh_n and fm_n)) else 0
     if rm_err:
         notes.append(rm_err + ", so Foreman and Katello are missing.")
     for it in rm + gh:
@@ -1360,10 +1682,83 @@ def upstream(s, product, opts):
         return {"error": " ".join(notes)}
     if product and "Satellite" not in product and opts["page"] == 0:
         notes.append("Upstream here means the projects behind Satellite; %s has little in them." % product)
+    if swapped and opts["page"] == 0:
+        notes.append("Searched with the upstream name%s: %s." % ("s" if len(swapped) > 1 else "", ", ".join(swapped)))
     if items and opts["page"] == 0:
         notes.append("Upstream is the open-source project, not Red Hat: a lead to the cause and the fix. Its version numbers are not Satellite versions.")
-    return {"items": items, "total": len(items) + page * (UP_RM + UP_GH), "auth": "public results", "note": " ".join(notes),
+    return {"items": items, "total": len(items) + page * (UP_RM + UP_GH + UP_FM), "auth": "public results", "note": " ".join(notes),
             "has_more": rm_more or gh_more, "more": "%s/search?q=%s&issues=1" % (REDMINE, urllib.parse.quote(plainq))}
+
+
+CODE_SCOPES = ("org:theforeman", "org:Katello")              # GitHub's code search takes one organisation per query
+CODE_ROWS = 3                                                   # per organisation and page
+CODE_NAME = re.compile(r"[A-Za-z][A-Za-z0-9]*_[A-Za-z0-9_]+|[a-z]+[A-Z][A-Za-z0-9]+|[A-Za-z0-9][\w-]*\.(?:ya?ml|rb|py|j2|rake|erb|conf|cfg|json|sh|ini|xml|service|repo|pp|go|java)\b")
+
+
+def code_terms(q):
+    """What a code search can use from a text: names with an underscore or a capital inside, and file names; a rake
+    task's last part (foreman_tasks:export_tasks -> export_tasks). At most two, since a code search needs all of them."""
+    out = []
+    for m in CODE_NAME.findall(re.sub(r"(?:/[\w.+-]+)+/([\w.+-]+)", r"\1", q)):
+        m = m.split(":")[-1]
+        if m.lower() not in [x.lower() for x in out]:
+            out.append(m)
+    return out[:2]
+
+
+def source_code(q, product, exact, opts):
+    """GitHub's code search in the projects behind Satellite, for the names a text quotes: an option, a variable, a
+    task or a file. Each hit links to the file at the version GitHub found, at the line that holds the name."""
+    ghk = keys()["github_token"]
+    if not ghk:
+        return {"items": [], "total": 0, "unavailable": "GitHub's code search needs a GitHub token; add one under Keys."}
+    terms = code_terms(q) or few_words(plain(q), 2).split()
+    terms, swapped = up_names(terms)
+    if not terms:
+        return {"items": [], "total": 0, "note": "Nothing in this text to look for in source code."}
+    qq = " ".join(("filename:" + x) if re.search(r"\.[a-z0-9]{1,5}$", x) else x for x in terms)
+    h = {"Accept": "application/vnd.github.text-match+json", "Authorization": "Bearer " + ghk}
+
+    def scope(sc):
+        code, raw = http(GITHUB + "/search/code?" + urllib.parse.urlencode({"q": qq + " " + sc, "per_page": CODE_ROWS, "page": opts["page"] + 1}), h)
+        if code in (403, 429):
+            return {"error": "GitHub allows 10 code searches a minute (each search here takes two); try again shortly."}
+        if code == 401:
+            return {"error": "GitHub refused the token under Keys."}
+        if code != 200:
+            return {"error": "GitHub answered %s." % (code or raw.decode("utf-8", "replace")[:60])}
+        try:
+            return json.loads(raw)
+        except ValueError:
+            return {"error": "GitHub's answer could not be read."}
+    answers = together(*[(lambda sc=sc: scope(sc)) for sc in CODE_SCOPES])
+    if all("error" in a for a in answers):
+        return {"error": answers[0]["error"]}
+    hits = [i for pair in zip_longest(*[a.get("items") or [] for a in answers]) for i in pair if i]
+    total = sum(int(a.get("total_count") or 0) for a in answers)
+    items = []
+
+    def one(i):
+        repo = (i.get("repository") or {}).get("full_name") or ""
+        url, path = i.get("html_url") or "", i.get("path") or ""
+        frag = " ".join(" ".join(str(m.get("fragment") or "").split()) for m in (i.get("text_matches") or [])[:2])
+        m = re.match(r"https://github\.com/([^/]+/[^/]+)/blob/([0-9a-f]{40})/(.+)$", url)
+        line = 0
+        if m:                                                # the line that holds the first name, read from the file itself
+            c, body = http("https://raw.githubusercontent.com/%s/%s/%s" % m.groups(), timeout=15)
+            if c == 200:
+                look = [x.lower() for x in terms if not x.startswith("filename:")]
+                for n, ln in enumerate(body.decode("utf-8", "replace").splitlines(), 1):
+                    if any(x in ln.lower() for x in look):
+                        line = n
+                        break
+        return {"title": "%s: %s" % (repo, path), "url": url + ("#L%d" % line if line else ""), "snippet": frag[:240], "text": frag[:2000],
+                "state": "source code", "meta": " · ".join(x for x in (repo, ("line %d" % line) if line else "", "pinned to the version GitHub found") if x)}
+    items = [x for x in together(*[(lambda i=i: one(i)) for i in hits]) if x and "error" not in x]
+    return {"items": items, "total": total, "has_more": any(int(a.get("total_count") or 0) > (opts["page"] + 1) * CODE_ROWS for a in answers if "error" not in a),
+            "words": terms, "auth": "your GitHub token",
+            "note": "Searched source code for: %s%s. Code shows what a release does, not what Red Hat supports." % (", ".join(terms), (" (upstream name%s: %s)" % ("s" if len(swapped) > 1 else "", ", ".join(swapped))) if swapped else ""),
+            "more": "https://github.com/search?type=code&q=" + urllib.parse.quote(qq + " org:theforeman")}
 
 
 def atlassian_auth():
@@ -1495,11 +1890,117 @@ PLAIN = {
 
 ERRATA_TEXT = laddered("errata", lambda s, p, o: portal(s, ["Errata"], p, o, "Errata"))
 
+PKG_RX = re.compile(r"^(.+)-([^-]+)-([^-]+)\.([^.]+)\.rpm$")                # name-version-release.arch.rpm
+PKG_SIDE = re.compile(r"(?i)extended update|update services|\bAUS\b|\bTUS\b|\bE4S\b|extended life|beta|\bSAP\b|ARM|Power|IBM z|s390|aarch64|ppc64")
+PKG_LINES = 10                                                              # release lines shown per package
+
+
+def pkg_family(variant):
+    """Red Hat Satellite Capsule -> Satellite Capsule; Red Hat Enterprise Linux for x86_64 -> RHEL."""
+    v = re.sub(r"^Red Hat\s+", "", str(variant)).replace("Enterprise Linux", "RHEL").replace("Extended Update Support", "EUS")
+    return re.sub(r"\s+for x86_64$", "", v).strip()
+
+
+def pkg_side(variant):
+    """A variant that is counted, not listed: another architecture, or one of RHEL's many update-service and long-life
+    streams. A product's own EUS stream (Satellite 6.16 EUS) is listed: its newest builds are only there."""
+    if re.search(r"(?i)ARM|Power|IBM z|s390|aarch64|ppc64|beta", variant):
+        return True
+    return "Enterprise Linux" in variant and (" - " in variant or PKG_SIDE.search(variant) is not None)
+
+
+def vkey(v):
+    return [int(t) for t in re.findall(r"\d+", str(v))[:4]]
+
+
+def packages(q, product, exact, opts):
+    """Red Hat's package records (the Customer Portal search, kind Packages): a package name gives its builds, grouped by
+    package and then by product, release and RHEL base, the newest build of each. One request; each build links to its
+    page in the Package Browser, where the portal lists its repositories and files."""
+    f = plain_spec(q, exact)
+    words = f["phrases"] + f["words"]
+    raw = " ".join(str(q).split())
+    name = raw.split(" ")[0] if raw else ""
+    by_name = bool(name) and len(raw.split(" ")) == 1 and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._+-]+", name) is not None
+    base = [("fq", 'documentKind:"Packages"'), ("fl", "allTitle,abstract,view_uri,lastModifiedDate,portal_product_filter")]
+    if opts.get("days"):
+        base.append(("fq", "lastModifiedDate:[NOW-%dDAYS TO *]" % opts["days"]))
+    tok, note = access_token()
+
+    def fetch(params):
+        url = (API if tok else HYDRA) + "?" + urllib.parse.urlencode(params)
+        code, body = http(url, {"Authorization": "Bearer " + tok} if tok else {})
+        if tok and code != 200:
+            code, body = http(HYDRA + "?" + urllib.parse.urlencode(params))
+        if code != 200:
+            return None, "Packages search answered %s" % (code or body.decode("utf-8", "replace")[:100])
+        try:
+            return json.loads(body).get("response") or {}, ""
+        except ValueError:
+            return None, "Packages search gave an answer that could not be read"
+
+    r, err, how = None, "", ""
+    if by_name:                                          # a package name: every build whose file name starts with it, newest first
+        esc = re.sub(r'([+\-&|!(){}\[\]^"~*?:\\/])', r"\\\1", name)
+        r, err = fetch([("q", "allTitle:%s*" % esc), ("rows", 200), ("start", opts["page"] * 200), ("sort", "lastModifiedDate desc")] + base)
+        how = "packages whose name starts with %s" % name
+    if not by_name or (r is not None and not r.get("docs")):
+        r, err = fetch([("q", q_portal(f)), ("rows", 100), ("start", opts["page"] * 100)] + base)
+        how = "packages whose name or description holds these words"
+    if r is None:
+        return {"error": err}
+    v = opts.get("ver")
+    mine_fam, mine_ver = (FAM_WORD.get(v["product"], ""), mine_of(v)) if v else ("", "")
+    pk = {}
+    for d in r.get("docs") or []:
+        m = PKG_RX.match(str(d.get("allTitle") or ""))
+        if not m:
+            continue
+        nm, build, arch = m.group(1), m.group(2) + "-" + m.group(3), m.group(4)
+        dist = (re.search(r"\.(el\d+[a-z]*)", m.group(3)) or [0, ""])[1]
+        e = pk.setdefault(nm, {"desc": " ".join(str(d.get("abstract") or "").split()), "lines": {}, "side": set(), "url": d.get("view_uri") or "", "date": str(d.get("lastModifiedDate") or "")[:10]})
+        for pf in d.get("portal_product_filter") or []:
+            p = str(pf).split("|")
+            if len(p) < 4:
+                continue
+            if product and p[0] != product:
+                continue
+            if pkg_side(p[1]):                            # RHEL update-service and long-life streams, other architectures: counted, not listed
+                e["side"].add((p[1], p[2]))
+                continue
+            key = (pkg_family(p[1]), p[2], dist)
+            ln = e["lines"].get(key)
+            if ln is None:                               # newest first: the first build seen for a line is its newest
+                e["lines"][key] = {"build": build, "arch": {arch}, "date": str(d.get("lastModifiedDate") or "")[:10], "url": d.get("view_uri") or ""}
+            elif ln["build"] == build:
+                ln["arch"].add(arch)
+    items = []
+    order = sorted(pk, key=lambda n: (n != name, not n.startswith(name), len(n), n)) if by_name else list(pk)
+    for nm in order:
+        e = pk[nm]
+        if not e["lines"] and not e["side"]:
+            continue
+        def mine(k):
+            return bool(mine_fam) and (mine_fam in k[0] or (mine_fam == "Enterprise Linux" and k[0].startswith("RHEL"))) and (k[1] == mine_ver or k[1].startswith(mine_ver + "."))
+        keys_ = sorted(e["lines"], key=lambda k: (not mine(k), not vkey(k[1]), [-x for x in vkey(k[1])], k[0], k[2]))
+        rows = [[" ".join(x for x in (k[0], k[1]) if x), k[2], e["lines"][k]["build"], ", ".join(sorted(e["lines"][k]["arch"])), e["lines"][k]["date"], e["lines"][k]["url"], mine(k)] for k in keys_]
+        items.append({"title": nm, "url": e["url"], "snippet": e["desc"][:320], "text": e["desc"][:2000], "ids": [],
+                      "meta": " · ".join(x for x in ("Package", "%d release line%s" % (len(rows), "" if len(rows) == 1 else "s"), "newest " + e["date"],
+                                                          ("also in %d other variant%s (update services, long-life, other architectures)" % (len(e["side"]), "" if len(e["side"]) == 1 else "s")) if e["side"] else "") if x),
+                      "rows": rows[:PKG_LINES], "rows_more": max(0, len(rows) - PKG_LINES),
+                      "vnote": ("has a build for %s" % v["text"]) if v and any(x[6] for x in rows) else ""})
+    got = len(r.get("docs") or [])
+    return {"items": items[:ROWS], "total": int(r.get("numFound") or 0), "unit": "builds", "auth": "signed in as you" if tok else "public results",
+            "note": " ".join(x for x in (note, "Each line is the newest build for that release, among the newest %d builds found. A build opens its Package Browser page, which lists its repositories and files." % got if items else "") if x),
+            "has_more": False, "words": [name] if by_name else words, "how": how, "read": "",
+            "more": "https://access.redhat.com/downloads/content/package-browser"}
+
+
 SOURCES = {
     "saved": ("Your saved items", lambda q, p, e, o: search_saved(plain(" ".join(forms(q, e)[0]["phrases"] + forms(q, e)[0]["words"])))),
-    "knowledge": ("Knowledge articles and solutions", laddered("knowledge", lambda s, p, o: portal(s, ["Solution", "Article"], p, o, "Knowledge"), whole=True)),
+    "knowledge": ("Knowledge articles and solutions", laddered("knowledge", lambda s, p, o: portal(s, ["Solution", "Article"], p, o, "Knowledge"), whole=True, fuse=True, names=True)),
     "suggest": ("Suggested by Red Hat", lambda q, p, e, o: suggest(q, p, e, o)),
-    "jira": ("Jira", laddered("jira", jira)),
+    "jira": ("Jira", laddered("jira", jira, fuse=True)),
     "bugzilla": ("Bugzilla", laddered("bugzilla", bugzilla)),
     "upstream": ("Upstream (Foreman, Katello, Pulp, Candlepin)", laddered("upstream", upstream, False)),
     "confluence": ("Confluence", laddered("confluence", confluence, False)),
@@ -1507,6 +2008,8 @@ SOURCES = {
     "errata": ("Errata", errata),
     "cve": ("CVEs", laddered("cve", lambda s, p, o: cve(s, o), False)),
     "docs": ("Product documentation", laddered("docs", lambda s, p, o: portal(s, ["Documentation"], p, o, "Documentation"))),
+    "packages": ("Packages", packages),
+    "source": ("Source code (Foreman, Katello, foremanctl)", source_code),
 }
 
 PAGE = r"""<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>rhfind</title><style>
@@ -1526,7 +2029,7 @@ a{color:#0066cc;text-decoration:none}a:hover{text-decoration:underline}
 mark{background:#fff3b0;padding:0 1px;border-radius:2px}
 .srcn{font-size:11px;padding:1px 7px;border-radius:9px;background:#e7e7e7;min-width:72px;text-align:center;white-space:nowrap}
 .chip{display:inline-block;padding:2px 9px;border-radius:11px;background:#e7e7e7;color:#151515;font-size:12px;cursor:pointer;margin:2px 3px 2px 0;border:0;font-family:inherit}
-.chip:hover{background:#d2d2d2}.chip.on{background:#0066cc;color:#fff}.chip.ph{display:none}.k-cve{background:#fce3e3}.k-erratum,.k-errata{background:#e2f0ff}.k-jira{background:#eae6fb}.k-kcs,.k-knowledge{background:#e4f5e8}.k-suggest{background:#fde2ef}.k-bugzilla{background:#fdf0d5}.k-upstream{background:#e0f3f3}.k-docs{background:#f0eadf}.k-confluence{background:#e6eefb}
+.chip:hover{background:#d2d2d2}.chip.on{background:#0066cc;color:#fff}.chip.ph{display:none}.k-cve{background:#fce3e3}.k-erratum,.k-errata{background:#e2f0ff}.k-jira{background:#eae6fb}.k-kcs,.k-knowledge{background:#e4f5e8}.k-suggest{background:#fde2ef}.k-bugzilla{background:#fdf0d5}.k-upstream{background:#e0f3f3}.k-docs{background:#f0eadf}.k-packages{background:#e0f1f1}.pk{border-collapse:collapse;width:100%;font-size:12.5px;margin:5px 0 2px}.pk th{text-align:left;font-weight:600;opacity:.7;border-bottom:1px solid #d2d2d2;padding:2px 6px 2px 0}.pk td{padding:3px 6px 3px 0;border-bottom:1px solid #eee;vertical-align:top}.pk td.b a{font-family:ui-monospace,Menlo,Consolas,monospace;font-size:12px}.pk tr.mine td{font-weight:600}.pk .dim{white-space:nowrap}.k-confluence{background:#e6eefb}
 .sbar{background:#fff;border:1px solid #d2d2d2;border-left:4px solid #0066cc;border-radius:8px;padding:8px 14px;margin:12px 22px 0}.sl{margin:3px 0;line-height:1.6}
 .lab{display:inline-block;min-width:96px;font-size:11px;text-transform:uppercase;letter-spacing:.05em;color:#6a6e73}
 .sq{font-family:"Red Hat Mono",Menlo,Consolas,monospace;font-size:13px;background:#f3f3f3;padding:2px 7px;border-radius:4px;word-break:break-word}
@@ -1555,16 +2058,16 @@ body.arr .arc{display:inline-flex}body.arr .ch[draggable]{cursor:grab}.card.fold
 .sv .btn.p{background:#0066cc;border-color:#0066cc;color:#fff}.sv h4{margin:16px 0 2px;font-size:12px;letter-spacing:.06em;text-transform:uppercase;color:#6a6e73}.sv .nt{white-space:pre-wrap;font-size:13px;color:#3c3f42;margin-top:3px}
 .rc{display:block;width:100%;text-align:left;background:none;border:0;border-bottom:1px solid #f0f0f0;padding:8px 0;cursor:pointer;font-family:inherit;font-size:13px}.rc:hover{background:#f7f9fc}
 .keys{max-width:760px;margin:20px auto;background:#fff;border:1px solid #d2d2d2;border-radius:8px;padding:18px 22px}.keys input{width:100%;padding:8px 10px;border:1px solid #b8bbbe;border-radius:6px;font-size:14px;margin:4px 0 2px}
-.keys h3{margin:16px 0 2px;font-size:14px}.keys button{padding:8px 16px;border:0;border-radius:6px;background:#0066cc;color:#fff;font-size:14px;cursor:pointer;margin-top:14px}.ok{color:#1e6b34}.hello{max-width:760px;margin:26px auto;color:#3c3f42;line-height:1.55;padding:0 22px}
+.keys h3{margin:16px 0 2px;font-size:14px}.kh{font-size:12.5px;margin:4px 0 0}.kh .ok{color:#1e4f18}.kh .bad{color:#a30000}.keys button{padding:8px 16px;border:0;border-radius:6px;background:#0066cc;color:#fff;font-size:14px;cursor:pointer;margin-top:14px}.ok{color:#1e6b34}.hello{max-width:760px;margin:26px auto;color:#3c3f42;line-height:1.55;padding:0 22px}
 @media(max-width:640px){.top{padding:10px 12px;gap:8px}.qw{flex-basis:100%;min-width:0}.wrap{padding:10px}.bar{padding-left:10px;padding-right:10px}.sbar,.best,.quiet{margin-left:10px;margin-right:10px}.lab{display:block;min-width:0}.pop{min-width:260px}}
 @THEMES@</style><script>try{var _t=JSON.parse(localStorage.getItem("rhfind.theme")||'"light"');if(_t==="dark"||_t==="neon")document.documentElement.setAttribute("data-theme",_t)}catch(e){}</script></head><body>
 <form class="top" id="f"><span class="logo">rh<span>find</span></span><span class="qw"><textarea id="q" rows="1" placeholder='Paste an error, a log line or a traceback; or type words, "a phrase", -aword, a CVE, an erratum, a bug key or an article number' autofocus></textarea><span class="foldb" id="foldb" role="button" style="display:none" title="show the whole paste"></span></span>
 <button>Search</button><nav class="tabs"><a href="#" id="tl" class="on">Results</a><a href="#" id="sl" title="your saved results">Saved<span class="badge" id="sbadge" title="saved items that match this search"></span></a><a href="#" id="rl">Recent</a><a href="#" id="kl">Keys</a><a href="#" id="ql" title="stop rhfind on this machine">Quit</a></nav></form>
-<div class="bar"><label><input type="checkbox" id="exact"> exact phrase</label><label><input type="checkbox" id="newest"> newest first</label><select id="since" class="sel" title="Only results updated in this time, on every site"><option value="">any date</option><option value="30">past month</option><option value="365">past year</option><option value="730">past 2 years</option><option value="1825">past 5 years</option></select><select id="bstat" class="sel" title="Jira and Bugzilla: which issues and bugs to show"><option value="">bugs: any status</option><option value="open">bugs: open</option><option value="fixed">bugs: fixed</option><option value="nofix">bugs: hide closed without a fix</option></select><input id="ver" size="22" placeholder="version, e.g. 6.15, RHEL 9.4, OCP 4.14" title="The release you are working on. Results then say whether a fix or a page is for it. Left empty, rhfind reads it from the paste when the paste names one."><span class="srcw"><button type="button" class="sel" id="srcb"></button><span class="pop" id="srcp"></span></span><a href="#" id="model" title="plain: the cleaned line goes once to each site, and each site's own order is shown. tuned: rhfind shortens the line, tries other forms when nothing comes back, puts the closest results first and picks best matches. This browser remembers it.">search: plain</a><a href="#" id="themel" title="light, dark or neon; this browser remembers it">theme</a><a href="#" id="widel" title="more, narrower columns of cards on a large screen; this browser remembers it">wide: off</a><a href="#" id="arrl" title="on: move cards with the arrows or by dragging their title bar, and fold the ones you do not need. Off: the standard order. This browser remembers your order.">arrange cards: off</a><a href="#" id="arrr" title="the standard order again, nothing folded">reset order</a><span class="pb" id="prodbar"></span></div>
+<div class="bar"><label><input type="checkbox" id="exact"> exact phrase</label><label><input type="checkbox" id="newest"> newest first</label><select id="since" class="sel" title="Only results updated in this time, on every site"><option value="">any date</option><option value="30">past month</option><option value="365">past year</option><option value="730">past 2 years</option><option value="1825">past 5 years</option></select><select id="bstat" class="sel" title="Jira and Bugzilla: which issues and bugs to show"><option value="">bugs: any status</option><option value="open">bugs: open</option><option value="fixed">bugs: fixed</option><option value="nofix">bugs: hide closed without a fix</option></select><input id="ver" size="22" placeholder="version, e.g. 6.15, RHEL 9.4, OCP 4.14" title="The release you are working on. Results then say whether a fix or a page is for it. Left empty, rhfind reads it from the paste when the paste names one."><span class="srcw"><button type="button" class="sel" id="srcb"></button><span class="pop" id="srcp"></span></span><a href="#" id="model" title="tuned (the default): rhfind shortens the line, searches knowledge articles in several forms and merges the answers by rank, tries other forms on the other sites when nothing comes back, and picks best matches. plain: the cleaned line goes once to each site, and each site's own order is shown. This browser remembers it.">search: tuned</a><a href="#" id="themel" title="light, dark or neon; this browser remembers it">theme</a><a href="#" id="widel" title="more, narrower columns of cards on a large screen; this browser remembers it">wide: off</a><a href="#" id="arrl" title="on: move cards with the arrows or by dragging their title bar, and fold the ones you do not need. Off: the standard order. This browser remembers your order.">arrange cards: off</a><a href="#" id="arrr" title="the standard order again, nothing folded">reset order</a><span class="pb" id="prodbar"></span></div>
 <div id="vs"><div id="said"></div><div class="best" id="best"></div><div id="main"></div><div class="quiet" id="quiet"></div></div><div id="vp" style="display:none"></div>
 <script>
 var T='@TOKEN@',PUB='@PUBLIC@',S=@SOURCES@,STOP=@STOP@,product='',SAVED={},HITS={},ITEMS={},WORDS={},HAS={},BEST={},PAGES={},FOUND={},ON=[],SEARCHED='',Q='',SAID=0,SHOW=4,ORDER=Object.keys(S),$=function(i){return document.getElementById(i)};
-var SHORT={knowledge:'Article',suggest:'Suggested',jira:'Jira',bugzilla:'Bugzilla',upstream:'Upstream',confluence:'Confluence',errata:'Erratum',cve:'CVE',docs:'Docs'},PL={knowledge:'Articles',suggest:'Suggested',jira:'Jira',bugzilla:'Bugzilla',upstream:'Upstream',confluence:'Confluence',errata:'Errata',cve:'CVEs',docs:'Docs',cases:'Cases'},STOPS={};STOP.forEach(function(w){STOPS[w]=1});
+var SHORT={knowledge:'Article',suggest:'Suggested',jira:'Jira',bugzilla:'Bugzilla',upstream:'Upstream',confluence:'Confluence',errata:'Erratum',cve:'CVE',docs:'Docs',packages:'Package',source:'Code'},PL={knowledge:'Articles',suggest:'Suggested',jira:'Jira',bugzilla:'Bugzilla',upstream:'Upstream',confluence:'Confluence',errata:'Errata',cve:'CVEs',docs:'Docs',cases:'Cases',packages:'Packages',source:'Code'},STOPS={};STOP.forEach(function(w){STOPS[w]=1});
 function E(s){return String(s==null?'':s).replace(/[&<>"]/g,function(c){return {'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]})}
 function ls(k,d){try{var v=localStorage.getItem(k);return v===null?d:JSON.parse(v)}catch(e){return d}}
 function lss(k,v){try{localStorage.setItem(k,JSON.stringify(v))}catch(e){}}
@@ -1581,7 +2084,7 @@ var Theme={list:['light','dark','neon'],cur:function(){return document.documentE
  set:function(t){if(t==='light')document.documentElement.removeAttribute('data-theme');else document.documentElement.setAttribute('data-theme',t);lss('rhfind.theme',t);$('themel').textContent='theme: '+t},
  cycle:function(){var l=this.list;this.set(l[(l.indexOf(this.cur())+1)%l.length])}};
 $('themel').textContent='theme: '+Theme.cur();
-var MODE=ls('rhfind.mode','plain')==='tuned'?'tuned':'plain';$('model').textContent='search: '+MODE;$('model').onclick=function(e){e.preventDefault();MODE=MODE==='plain'?'tuned':'plain';lss('rhfind.mode',MODE);$('model').textContent='search: '+MODE;if(Q)run()};$('themel').onclick=function(e){e.preventDefault();Theme.cycle()};
+var MODE=ls('rhfind.search','tuned')==='plain'?'plain':'tuned';$('model').textContent='search: '+MODE;$('model').onclick=function(e){e.preventDefault();MODE=MODE==='plain'?'tuned':'plain';lss('rhfind.search',MODE);$('model').textContent='search: '+MODE;if(Q)run()};$('themel').onclick=function(e){e.preventDefault();Theme.cycle()};
 /* wide screen and arranged cards: both off unless switched on; the order and the folded cards are kept by this browser */
 var WIDE=ls('rhfind.wide',false)===true,ARR=ls('rhfind.arrange',false)===true,AORD=ls('rhfind.order',[]),FOLD=ls('rhfind.fold',[]),DRAG='';
 function lay(){$('widel').textContent='wide: '+(WIDE?'on':'off');$('arrl').textContent='arrange cards: '+(ARR?'on':'off');$('arrr').style.display=ARR?'':'none';document.body.classList.toggle('arr',ARR);
@@ -1631,6 +2134,7 @@ function row(k,x,i,words,hide){var m=match(x,words);x._m=m;
  return '<div class="it'+(hide?' hid':'')+'"><div class="t"><span class="rt">'+(x.related?'<a href="#" class="relbtn" data-r="'+E(x.related)+'" title="show what it links to">links</a><span class="dot"> &middot; </span>':'')+'<a href="#" class="cp" data-c="'+k+':'+i+'" title="copy the title and the link, to paste into a case">copy</a></span>'+star(k,i)+'<a target="_blank" rel="noopener" href="'+E(x.url)+'">'+hl(x.title,words)+'</a></div>'+
   '<div class="m">'+(m.tag?'<span class="mt '+m.c+'" title="how much of what was searched this result contains">'+m.tag+'</span>':'')+pills(x)+E(x.meta||'')+vn(x,!!x.meta)+'</div>'+
   (x.snippet||x.text?'<div class="s" data-c="'+k+':'+i+'" title="click to read it all">'+hl(bit(x,words),words)+'</div>':'')+
+  (x.rows&&x.rows.length?'<table class="pk"><tr><th>Release</th><th>Base</th><th>Newest build</th><th>Arch</th><th>Published</th></tr>'+x.rows.map(function(r){return '<tr'+(r[6]?' class="mine" title="your release"':'')+'><td>'+E(r[0])+'</td><td>'+E(r[1])+'</td><td class="b"><a target="_blank" rel="noopener" href="'+E(r[5])+'" title="open this build in the Package Browser: its repositories and files">'+E(r[2])+'</a></td><td>'+E(r[3])+'</td><td class="dim">'+E(r[4])+'</td></tr>'}).join('')+'</table>'+(x.rows_more?'<div class="dim">'+x.rows_more+' more release lines: open the package on the site</div>':''):'')+
   '<div class="rel">'+chips(x.ids)+'</div></div>'}
 /* an article that both the portal search and Red Hat's matcher found is marked in both cards */
 function artId(u){var m=/\/(?:solutions|articles|kb)\/(\d+)/.exec(String(u||''));return m?m[1]:''}
@@ -1655,21 +2159,22 @@ function pack(){var w=$('main').querySelector('.wrap');if(!w)return;var cards=or
  cards.forEach(function(c){var to=cols[0];cols.forEach(function(d){if(d.offsetHeight<to.offsetHeight)to=d});to.appendChild(c)});folds()}
 window.addEventListener('resize',function(){var w=$('main').querySelector('.wrap');if(w&&ncols(w,w.querySelectorAll('.card').length)!==w._n)pack()});
 function keyOf(k,x){var t=String(x.title||'');return k==='jira'||k==='bugzilla'?t.split(':')[0]:(/RH[SBE]A-\d{4}:\d+|CVE-\d{4}-\d+/.exec(t)||[''])[0]}
-function best(k){if(MODE==='plain'){BEST={};$('best').innerHTML='';return}BEST[k]=ITEMS[k].slice(0,3).map(function(x,i){return {k:k,i:i,x:x,m:x._m||{s:0}}}).filter(function(e){return e.m.s>=1.5&&e.m.run&&(k!=='docs'||e.m.seq!==false)}).sort(function(a,b){return b.m.s-a.m.s||a.i-b.i}).slice(0,k==='knowledge'?2:1);
+function best(k){if(MODE==='plain'){BEST={};$('best').innerHTML='';return}if(k==='packages'||k==='source')return;BEST[k]=ITEMS[k].slice(0,3).map(function(x,i){return {k:k,i:i,x:x,m:x._m||{s:0}}}).filter(function(e){return e.m.s>=1.5&&e.m.run&&(k!=='docs'||e.m.seq!==false)}).sort(function(a,b){return b.m.s-a.m.s||a.i-b.i}).slice(0,k==='knowledge'?2:1);
  var all=[];ORDER.forEach(function(s){(BEST[s]||[]).forEach(function(e){all.push(e)})});all.sort(function(a,b){return b.m.s-a.m.s||ORDER.indexOf(a.k)-ORDER.indexOf(b.k)});var bu={};all=all.filter(function(e){var u=e.x.url;if(u&&bu[u])return false;bu[u]=1;return true}).slice(0,8);
  $('best').innerHTML=all.length?'<div class="bh">Best matches <span class="dim" style="font-weight:400">the closest result from each site: the most of what was searched, among each site\'s first answers</span></div>'+all.map(function(e,idx){var x=e.x,nm='',key=e.k==='knowledge'?'':keyOf(e.k,x);
   if(key)all.forEach(function(a,ai){if(!nm&&a.k==='knowledge'&&(a.x.ids||[]).some(function(d){return d.id===key}))nm='<span class="dim nm" title="the article lists '+E(key)+'">'+(ai<idx?'↑ named in the article above':'↓ named in the article below')+'</span>'});
   return '<div class="bi"><span class="srcn k-'+e.k+'">'+E(SHORT[e.k]||S[e.k])+'</span>'+star(e.k,e.i)+'<a class="bt" target="_blank" rel="noopener" href="'+E(x.url)+'">'+hl(x.title,WORDS[e.k])+'</a><span class="mt '+e.m.c+'">'+e.m.tag+'</span>'+pills(x)+vn(x,0)+nm+'</div>'}).join(''):''}
 function fill(k,j,ms,more){var h=$('h-'+k),b=$('b-'+k);
  if(!more&&MODE!=='plain'&&(k==='jira'||k==='bugzilla')&&j.items)j.items=j.items.map(function(x,i){return {x:x,i:i,s:match(x,j.words).s}}).sort(function(a,b){return b.s-a.s||a.i-b.i}).map(function(e){return e.x});
+ if(j.unavailable){if(more){foot(k);return}return quiet(k,E(j.unavailable),0,'not answering')}
  if(j.error){if(more){foot(k);return}return quiet(k,E(j.error),1,'failed')}
  if(j.linkout||j.auth==='a link, not a search')return quiet(k,j.linkout?'<a target="_blank" rel="noopener" href="'+E(j.linkout)+'">'+E(j.linktext)+' &rarr;</a> <span class="dim">opens Lightning with your own sign-in; rhfind does not read cases</span>':E(j.note||''),0,j.linkout?'a link':'not set up');
  if(!h)return;var base=more?ITEMS[k].length:0;ITEMS[k]=more?ITEMS[k].concat(j.items):j.items;WORDS[k]=j.words;HAS[k]=j.has_more;var n=ITEMS[k].length;
  if(!more&&!n)return quiet(k,(j.auth==='not signed in'?'nothing: it needs your own sign-in (Keys)':'nothing found')+(j.more?' &middot; <a target="_blank" rel="noopener" href="'+E(j.more)+'">search the site</a>':'')+(j.note?' <span class="dim">'+E(j.note)+'</span>':''),0,j.auth==='not signed in'?'needs sign-in':'none');
- h.innerHTML=E(j.auth||'')+' &middot; '+(j.total>n?n+' of '+j.total:n+' found')+' &middot; '+(ms/1000).toFixed(1)+' s'+(j.more?' &middot; <a target="_blank" rel="noopener" href="'+E(j.more)+'">all on the site</a>':'');
+ h.innerHTML=E(j.auth||'')+' &middot; '+(j.unit?n+' package'+(n===1?'':'s')+' &middot; '+j.total+' '+E(j.unit):j.total>n?n+' of '+j.total:n+' found')+' &middot; '+(ms/1000).toFixed(1)+' s'+(j.more?' &middot; <a target="_blank" rel="noopener" href="'+E(j.more)+'">all on the site</a>':'');
  var rows=j.items.map(function(x,i){return row(k,x,base+i,j.words,!more&&i>=SHOW)}).join('');
  if(more)b.insertAdjacentHTML('beforeend',rows);else{b.innerHTML=(j.note?'<div class="note" title="click to read it all">'+E(j.note)+'</div>':'')+rows;best(k)}
- foot(k);FOUND[k]={n:j.total>n?j.total:n};found();if(k==='knowledge'||k==='suggest')agree();if(!more)pack();
+ foot(k);FOUND[k]={n:j.unit?n:j.total>n?j.total:n};found();if(k==='knowledge'||k==='suggest')agree();if(!more)pack();
  if(k==='knowledge'&&!more&&j.products&&j.products.length&&!product)$('prodbar').innerHTML='<span class="dim">narrow by product:</span> '+j.products.map(function(p,i){return '<button class="chip'+(i>=5?' ph':'')+'" data-p="'+E(p[0])+'">'+E(p[0])+' ('+p[1]+')</button>'}).join('')+(j.products.length>5?'<button class="chip" data-pm="1">'+(j.products.length-5)+' more</button>':'')}
 function said(j){var v=j.version,s=j.searched||Q.replace(/\s+/g,' ').trim(),G='https://www.google.com/search?q=',changed=j.picked||s!==Q.replace(/\s+/g,' ').trim();SEARCHED=s;
  $('said').innerHTML='<div class="sbar"><div class="sl">'+
@@ -1688,12 +2193,14 @@ function how(j){var q1=$('sq1');if(!q1)return;
  if(j.read&&!$('readl').textContent)$('readl').textContent='read '+j.read.replace(/^Read /,'').replace(/\.$/,'')}
 function ask(k,page){var t0=Date.now();return fetch('api/search?'+new URLSearchParams({src:k,q:Q,product:product,exact:$('exact').checked?'1':'',sort:$('newest').checked?'new':'',since:$('since').value,status:$('bstat').value,ver:$('ver').value,page:page,mode:MODE})).then(function(r){return r.json()}).then(function(j){
    if(page===0&&!SAID&&!j.error){SAID=1;said(j)}if(page===0&&!j.error)how(j);fill(k,j,Date.now()-t0,page>0)}).catch(function(){fill(k,{error:'rhfind did not answer; is it still running?'},0,page>0)})}
+function pkgish(q){var w=q.trim().split(/\s+/);return w.length===1&&/^[a-z0-9][a-z0-9._+-]{1,79}$/i.test(w[0])&&!/^(CVE-\d|RH[SBE]A-\d|[A-Z][A-Z0-9]+-\d+$|\d+$)/.test(w[0])}
+function codeish(q){return /[A-Za-z][A-Za-z0-9]*_[A-Za-z0-9_]+|[a-z]+[A-Z][A-Za-z0-9]+|[A-Za-z0-9][\w-]*\.(?:ya?ml|rb|py|j2|rake|erb|conf|cfg|json|sh|ini|xml|service|repo|pp|go|java)\b/.test(q)}
 function cveish(q){return /CVE-\d{4}|RH[SBE]A-\d{4}|secur|vulnerab|exploit|\bflaws?\b|attack|injection|overflow/i.test(q)||q.trim().split(/\s+/).length<=2}
 function savedHits(){HITS={};$('sbadge').textContent='';fetch('api/search?'+new URLSearchParams({src:'saved',q:Q})).then(function(r){return r.json()}).then(function(j){(j.items||[]).forEach(function(x){HITS[x.url]=1});$('sbadge').textContent=(j.items||[]).length||''}).catch(function(){})}
 function view(t){$('vs').style.display=t==='tl'?'':'none';$('vp').style.display=t==='tl'?'none':'';['tl','sl','rl','kl'].forEach(function(x){$(x).className=x===t?'on':''})}
 function run(){Q=$('q').value;if(!Q.trim())return;view('tl');var on=srcs();
  $('main').innerHTML='<div class="wrap">'+on.map(card).join('')+'</div>';$('quiet').innerHTML='';$('best').innerHTML='';$('said').innerHTML='';SAID=0;BEST={};PAGES={};ITEMS={};FOUND={};ON=on;pack();fold();if(!product)$('prodbar').innerHTML='';
- on.forEach(function(k){PAGES[k]=0;if(k==='cve'&&!cveish(Q))quiet(k,'not searched: security entries rarely match an error message. <a href="#" class="force" data-m="cve">Search CVEs anyway</a>',0,'not searched');else ask(k,0)});
+ on.forEach(function(k){PAGES[k]=0;if(k==='cve'&&!cveish(Q))quiet(k,'not searched: security entries rarely match an error message. <a href="#" class="force" data-m="cve">Search CVEs anyway</a>',0,'not searched');else if(k==='packages'&&!pkgish(Q))quiet(k,'not searched: this does not look like a package name. <a href="#" class="force" data-m="packages">Search packages anyway</a>',0,'not searched');else if(k==='source'&&!codeish(Q))quiet(k,'not searched: no option, variable, task or file name in this text. <a href="#" class="force" data-m="source">Search source code anyway</a>',0,'not searched');else ask(k,0)});
  savedHits();history.replaceState(null,'','#q='+encodeURIComponent(Q))}
 function grow(){var q=$('q');q.style.height='auto';q.style.height=Math.min(170,q.scrollHeight)+'px'}
 /* after a search the paste folds to one line; click it (or the button) to see it all again */
@@ -1731,8 +2238,10 @@ function recentPage(){view('rl');var on=ls('rhfind.recent.on',false);
 document.addEventListener('click',function(e){var b=e.target.closest&&e.target.closest('.rc');if(!b)return;var x=ls('rhfind.recent',[])[+b.getAttribute('data-rc')];if(!x)return;$('q').value=x.q;$('ver').value=x.v||'';grow();product='';run()});
 function keysPage(){view('kl');fetch('api/keys').then(function(r){return r.json()}).then(function(j){
  $('vp').innerHTML='<div class="keys"><b style="font-size:16px">Your keys and settings</b><p class="dim" style="font-size:13px">Each one is optional. Without it that source shows public results. Keys are saved in <code>'+E(j.file)+'</code>, readable only by you, and each is sent only to the system it belongs to. This page never shows a saved key again.</p>'+
-  j.keys.map(function(k){return '<h3>'+E(k.label)+' '+(k.set?'<span class="ok">saved</span>':'<span class="dim">not set</span>')+'</h3><div class="dim">'+E(k.help)+'</div><input type="'+(k.secret?'password':'text')+'" autocomplete="off" data-k="'+k.name+'" value="'+E(k.value||'')+'" placeholder="'+(k.set&&k.secret?'leave empty to keep the saved one':'paste it here')+'">'+(k.set?'<label class="dim"><input type="checkbox" data-del="'+k.name+'"> remove the saved one</label>':'')}).join('')+
-  '<div><button id="ks">Save</button> <span id="km" class="dim"></span></div></div>';
+  j.keys.map(function(k){return '<h3>'+E(k.label)+' '+(k.set?'<span class="ok">saved</span>':'<span class="dim">not set</span>')+'</h3><div class="dim">'+E(k.help)+'</div><input type="'+(k.secret?'password':'text')+'" autocomplete="off" data-k="'+k.name+'" value="'+E(k.value||'')+'" placeholder="'+(k.set&&k.secret?'leave empty to keep the saved one':'paste it here')+'">'+(k.set?'<label class="dim"><input type="checkbox" data-del="'+k.name+'"> remove the saved one</label>':'')+'<div class="kh" id="kh-'+k.name+'"></div>'}).join('')+
+  '<div><button id="ks">Save</button> <button id="kc" type="button" title="tries each saved key once against its own site; nothing is changed">Check my keys</button> <span id="km" class="dim"></span></div></div>';
+ $('kc').onclick=function(){$('km').textContent='checking...';fetch('api/keycheck',{method:'POST',headers:{'X-Rhfind':T,'Content-Type':'application/json'},body:'{}'}).then(function(r){return r.json()}).then(function(h){$('km').textContent=h.error||'';
+   [].forEach.call(document.querySelectorAll('.kh'),function(e){e.innerHTML=''});Object.keys(h.keys||{}).forEach(function(n){var e=$('kh-'+n);if(e)e.innerHTML='<span class="'+(h.keys[n].ok?'ok':'bad')+'">'+(h.keys[n].ok?'&#10003; ':'&#10007; ')+E(h.keys[n].text)+'</span>'})}).catch(function(){$('km').textContent='rhfind did not answer'})};
  $('ks').onclick=function(){var d={};[].forEach.call(document.querySelectorAll('[data-k]'),function(i){if(i.value.trim())d[i.getAttribute('data-k')]=i.value.trim()});[].forEach.call(document.querySelectorAll('[data-del]'),function(c){if(c.checked)d[c.getAttribute('data-del')]=''});
   fetch('api/keys',{method:'POST',headers:{'X-Rhfind':T,'Content-Type':'application/json'},body:JSON.stringify(d)}).then(function(r){return r.json()}).then(function(j){if(j.ok)keysPage();else $('km').textContent=j.error||'not saved'})}})}
 function savedPage(){view('sl');loadSaved().then(function(j){var all=j.items||[];
@@ -1970,8 +2479,8 @@ class H(BaseHTTPRequestHandler):
         u = urllib.parse.urlparse(self.path)
         qs = {k: v[0] for k, v in urllib.parse.parse_qs(u.query).items()}
         if u.path == "/":
-            self.send(200, PAGE.replace("@THEMES@", theme_css()).replace("@TOKEN@", self.token).replace("@PUBLIC@", "1" if PUBLIC else "").replace("@SOURCES@", json.dumps({k: v[0] for k, v in SOURCES.items() if k != "saved" and not (PUBLIC and k in ("confluence", "cases"))})).replace("@STOP@", json.dumps(sorted(STOP_WORDS))), "text/html")
-        elif u.path == "/api/search" and qs.get("src") in SOURCES and not (PUBLIC and qs.get("src") in ("confluence", "cases")):
+            self.send(200, PAGE.replace("@THEMES@", theme_css()).replace("@TOKEN@", self.token).replace("@PUBLIC@", "1" if PUBLIC else "").replace("@SOURCES@", json.dumps({k: v[0] for k, v in SOURCES.items() if k != "saved" and not (PUBLIC and k in ("confluence", "cases", "source"))})).replace("@STOP@", json.dumps(sorted(STOP_WORDS))), "text/html")
+        elif u.path == "/api/search" and qs.get("src") in SOURCES and not (PUBLIC and qs.get("src") in ("confluence", "cases", "source")):
             line, picked = key_line(qs.get("q", ""))
             q = clean(line)
             if len(q) < 2:
@@ -1988,6 +2497,8 @@ class H(BaseHTTPRequestHandler):
                 out["version"] = ver
             except Exception as e:                              # one source failing must not take the page down
                 out = {"error": "%s failed here: %s" % (SOURCES[qs["src"]][0], str(e)[:120])}
+            if out.get("error") and re.search(r"\b429\b|slow down", out["error"]):
+                out["error"] = (slow_note() or "This site asked rhfind to slow down.") + " The other sites are not affected."
             out["searched"], out["picked"] = q, picked
             if page == 0:
                 out["others"] = error_lines(qs.get("q", ""), line) if picked else []
@@ -2019,6 +2530,13 @@ class H(BaseHTTPRequestHandler):
             self.send(200, {"ok": True})
             threading.Thread(target=self.server.shutdown, daemon=True).start()
             return
+        if self.path == "/api/keycheck" and not PUBLIC:
+            if not hmac.compare_digest(self.headers.get("X-Rhfind", ""), self.token):
+                return self.send(403, {"error": "not from the rhfind page"})
+            try:
+                return self.send(200, {"keys": key_health()})
+            except Exception as e:
+                return self.send(200, {"error": "the check failed here: %s" % str(e)[:120]})
         if self.path not in ("/api/keys", "/api/saved") or (PUBLIC and self.path == "/api/keys"):
             return self.send(404, {"error": "not found"})
         try:

@@ -7,16 +7,16 @@ at the same time and puts the answers side by side.
 
 *The screenshots on this page show made-up example data.*
 
-It searches knowledge articles and solutions, product documentation, errata, CVEs, Jira, Bugzilla, Confluence and
-the upstream projects behind Satellite (Foreman, Katello, Pulp, Candlepin), and asks the Customer Portal for its own
-suggestions. It also gives you a link that runs the
-same search over your cases in Lightning.
+It searches knowledge articles and solutions, product documentation, errata, CVEs, packages, Jira, Bugzilla,
+Confluence and the upstream projects behind Satellite (Foreman, Katello, Pulp, Candlepin) with their source code, and
+asks the Customer Portal for its own suggestions. It also gives you a link that runs the same search over your cases
+in Lightning.
 
 - **One file, nothing to install.** Python 3.8 or newer, standard library only.
 - **Runs on your own machine.** It listens on 127.0.0.1 only.
 - **Works without keys.** Every site shows its public results. Your own keys add what your account may see.
-- **Two ways to search.** *Plain* sends your line to each site as you wrote it; *tuned* shortens it and tries other
-  forms. One click switches between them.
+- **Two ways to search.** *Tuned* shortens your line, searches it in several forms and merges the answers; *plain*
+  sends it to each site as you wrote it. One click switches between them.
 - **The same search every time.** Fixed rules pick the error line, clean it and build the search.
 
 ## Quick start
@@ -50,7 +50,7 @@ tab.
 | Red Hat offline token | knowledge articles, Red Hat's suggestions, documentation, errata, CVEs | public results | https://access.redhat.com/management/api |
 | Atlassian e-mail address and API token (both) | Jira, Confluence | Jira: public issues. Confluence: nothing | https://id.atlassian.com/manage-profile/security/api-tokens |
 | Bugzilla API key | Bugzilla | public bugs | https://bugzilla.redhat.com, Preferences, API Keys |
-| GitHub token (no scopes needed) | upstream search of Pulp and Candlepin | 10 searches a minute instead of 30 | https://github.com/settings/tokens |
+| GitHub token (no scopes needed) | upstream search on GitHub (Foreman, Katello, Pulp, Candlepin) and the Source code card | Upstream: 10 searches a minute instead of 30. Source code: not searched | https://github.com/settings/tokens |
 | Lightning address (not a key) | the link that searches your cases | no cases link | copy it from your browser, for example `https://yourcompany.lightning.force.com` |
 
 - Keys are saved in `~/.config/rhfind/keys.json`, readable only by you. Set `RHFIND_CONFIG` to keep the file
@@ -68,11 +68,11 @@ tab.
 flowchart LR
     A[Your paste or words] --> B[Pick the line that carries the error]
     B --> C[Clean it: dates, host names, addresses and ids out]
-    C --> D[Plain: the line as written. Tuned: the message, then its distinctive words]
-    D --> E1[Customer Portal: articles, suggestions, docs, errata, CVEs]
+    C --> D[Tuned: several forms of the line, merged. Plain: the line as written]
+    D --> E1[Customer Portal: articles, suggestions, docs, errata, CVEs, packages]
     D --> E2[Jira and Confluence]
     D --> E3[Bugzilla]
-    D --> E4[Upstream: Redmine and GitHub]
+    D --> E4[Upstream: Redmine and GitHub, issues and source code]
     D --> E5[Lightning: a link only]
     E1 --> F[One page: every site's answers, status, your release]
     E2 --> F
@@ -84,34 +84,38 @@ flowchart LR
 1. **Pick the line.** From a paste of several lines it takes the one that carries the error: the last error line of
    a Python or Ruby traceback, the last `Caused by:` of a Java trace, the first line of a kernel oops, the `msg` or
    `error` of a JSON or `key=value` line. The other error lines are offered as buttons.
-2. **Clean it.** Dates, the host name of a syslog prefix, host names, addresses, UUIDs, process numbers and package
-   versions are taken out. The page shows what was actually searched.
+2. **Clean it.** Dates and times, the host name of a syslog prefix, host names, addresses, UUIDs, process numbers
+   and package versions are taken out. The page shows what was actually searched.
 3. **Build the search.** This depends on the search mode (see below). In plain mode the cleaned line goes to each
-   site as it is. In tuned mode a long line is searched by the message of its exception first; if a site finds
-   nothing, its distinctive words are tried once; for knowledge articles a message of several clauses is searched
-   whole and by its last clause, and the two answers are merged; short names are read as the words the sites use
-   (CV as content view, AK as activation key; the table `ABBR` in `rhfind.py`). Error numbers and codes such as
-   `Errno 13`, `404` or `ORA-01555` are kept in both modes.
-4. **Ask every site at once.** In plain mode one search is one request per site, in tuned mode one to four. Nothing
-   is downloaded in bulk. Answers are remembered for ten minutes while rhfind runs.
-5. **Show one page.** In plain mode each site's results keep that site's own order. In tuned mode Jira and Bugzilla,
-   which have no useful order of their own, are ordered by how much of the search each result holds, and a Best
-   matches list leads the page.
+   site as it is. In tuned mode a long line is turned into several shorter forms: the message of its exception, the
+   same message without quoted names and paths, its distinctive words, and its few topic words. For knowledge
+   articles and Jira every form is searched and the answers are merged by rank, so a result that several forms
+   agree on leads. On the other sites the next form is tried when one finds nothing, and when the first results do
+   not mention the topic words, a search for those words is mixed in and the card says so. Short names are read as
+   the words the sites use (CV as content view, AK as activation key; the table `ABBR` in `rhfind.py`), and
+   upstream a Red Hat command is searched under its upstream name (`satellite-installer` as `foreman-installer`).
+   Error numbers and codes such as `Errno 13`, `404` or `ORA-01555` are kept in both modes.
+4. **Ask every site at once.** In plain mode each site gets one search; in tuned mode up to six. Nothing is
+   downloaded in bulk. Answers are remembered for ten minutes while rhfind runs.
+5. **Show one page.** In plain mode each site's results keep that site's own order. In tuned mode the merged
+   knowledge results keep their first answer, and below it the results that name a program, a class or a file from
+   your line come before those that only share common words; Jira and Bugzilla, which have no useful order of their
+   own, are ordered by how much of the search each result holds; and a Best matches list leads the page.
 
 ### Plain and tuned
 
 The **search:** link beside the theme link switches the mode, runs the search again, and is remembered by your
-browser. Plain is the default.
+browser. Tuned is the default.
 
-| | Plain | Tuned |
+| | Tuned | Plain |
 |---|---|---|
-| What each site receives | the cleaned line, as you wrote it | a shortened form of the line |
-| Requests per site | one | one to four (other forms when nothing comes back) |
-| Order of results | each site's own | Jira and Bugzilla by how much of the search a result holds |
-| Best matches | no | yes |
+| What each site receives | shortened forms of the line | the cleaned line, as you wrote it |
+| Searches per site | up to six (every form for knowledge articles and Jira, other forms elsewhere when nothing comes back) | one |
+| Order of results | knowledge articles and Jira merged by rank; Jira and Bugzilla by how much of the search a result holds | each site's own |
+| Best matches | yes | no |
 
-Plain suits a line you have already picked and want searched exactly; tuned suits a long or messy line. Your own
-operators (`"a phrase"`, `-word`) and the **exact phrase** box work in both.
+Tuned suits a pasted error or log line; plain suits words you have already picked and want searched exactly. Your
+own operators (`"a phrase"`, `-word`) and the **exact phrase** box work in both.
 
 ## Reading the results
 
@@ -141,6 +145,14 @@ operators (`"a phrase"`, `-word`) and the **exact phrase** box work in both.
 - An ID in a result (a bug key, an erratum, a CVE, an article number) is a button that searches for it.
 - **copy** copies a result's title and address. **links** shows what a Jira issue links to.
 - CVEs are searched only for a CVE, an erratum, a short name or security words. *Search CVEs anyway* is one click.
+- **Packages** is searched when you type a single package name. It lists the package's builds by product, release
+  and RHEL base, the newest of each, with a link to the build's page in the Package Browser. *Search packages
+  anyway* is one click.
+- **Upstream** shows the Foreman project's Redmine issues and, from GitHub, the issues and pull requests of Pulp,
+  Candlepin, Foreman and Katello. Upstream version numbers are not Satellite versions.
+- **Source code** searches the Foreman and Katello projects on GitHub for the names your text quotes (an option, a
+  variable, a task, a file) and links each hit to its line. It needs a GitHub token and is searched only when the
+  text holds such a name; *Search source code anyway* is one click.
 - **Sources** picks which sites to search. **exact phrase** treats everything you typed as one phrase, and
   **newest first** orders every site by date. Your own operators work: `"a phrase"` and `-word`.
 - The **date** list keeps results updated in the past month, year, 2 years or 5 years, on every site.
@@ -190,5 +202,5 @@ table `PRODUCTS` in `rhfind.py` maps them (add a line for another product).
 ## On a shared server
 
 `python3 rhfind.py --public` is for a copy that several people reach through another app. It shows public results
-only, has no Keys page, reads no keys file, and leaves out Confluence and Lightning. It still listens on 127.0.0.1
-only; the other app passes requests on to it.
+only, has no Keys page, reads no keys file, and leaves out Confluence, Lightning and Source code. It still listens
+on 127.0.0.1 only; the other app passes requests on to it.
