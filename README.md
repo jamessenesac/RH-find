@@ -48,6 +48,7 @@ tab.
 | Key | Sites it is used for | Without it | Where you create it |
 |---|---|---|---|
 | Red Hat offline token | knowledge articles, Red Hat's suggestions, documentation, errata, CVEs | public results | https://access.redhat.com/management/api |
+| Red Hat search key | the public Customer Portal search: knowledge articles, Red Hat's suggestions, documentation, errata, packages | not sent. It is not needed while your offline token works | Red Hat gives these keys to registered applications |
 | Atlassian e-mail address and API token (both) | Jira, Confluence | Jira: public issues. Confluence: nothing | https://id.atlassian.com/manage-profile/security/api-tokens |
 | Bugzilla API key | Bugzilla | public bugs | https://bugzilla.redhat.com, Preferences, API Keys |
 | GitHub token (no scopes needed) | upstream search on GitHub (Foreman, Katello, Pulp, Candlepin) and the Source code card | Upstream: 10 searches a minute instead of 30. Source code: not searched | https://github.com/settings/tokens |
@@ -87,7 +88,8 @@ flowchart LR
 2. **Clean it.** Dates and times, the host name of a syslog prefix, host names, addresses, UUIDs, process numbers
    and package versions are taken out. The page shows what was actually searched.
 3. **Build the search.** This depends on the search mode (see below). In plain mode the cleaned line goes to each
-   site as it is. In tuned mode a long line is turned into several shorter forms: the message of its exception, the
+   site as it is. The Customer Portal refuses a search that holds some file paths (a path under `/var/log`, for
+   one): such a path is searched as its words, which find the same documents, and in plain mode the card says so. In tuned mode a long line is turned into several shorter forms: the message of its exception, the
    same message without quoted names and paths, its distinctive words, and its few topic words. For knowledge
    articles and Jira every form is searched and the answers are merged by rank, so a result that several forms
    agree on leads. On the other sites the next form is tried when one finds nothing, and when the first results do
@@ -143,6 +145,8 @@ own operators (`"a phrase"`, `-word`) and the **exact phrase** box work in both.
 - The summary under a result is the sentence of its text that holds the most searched words. Click it to read the
   whole text.
 - An ID in a result (a bug key, an erratum, a CVE, an article number) is a button that searches for it.
+- A Bugzilla bug that Red Hat moved to Jira says *continued in Jira* with the issue's key, which is a button. A Jira
+  fix version says when it was released, or its planned date when Jira gives one.
 - **copy** copies a result's title and address. **links** shows what a Jira issue links to.
 - CVEs are searched only for a CVE, an erratum, a short name or security words. *Search CVEs anyway* is one click.
 - **Packages** is searched when you type a single package name. It lists the package's builds by product, release
@@ -204,3 +208,7 @@ table `PRODUCTS` in `rhfind.py` maps them (add a line for another product).
 `python3 rhfind.py --public` is for a copy that several people reach through another app. It shows public results
 only, has no Keys page, reads no keys file, and leaves out Confluence, Lightning and Source code. It still listens
 on 127.0.0.1 only; the other app passes requests on to it.
+
+A shared copy can search the Customer Portal signed in all the same: keep a Red Hat offline token in a file that only
+the server can read and name the file in `RHFIND_REDHAT_TOKEN_FILE`. `RHFIND_SEARCH_KEY_FILE` does the same for a
+search key. Everyone who reaches that copy then sees what that account may see.

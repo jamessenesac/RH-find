@@ -32,7 +32,7 @@ from itertools import zip_longest
 import argparse, base64, colorsys, hmac, json, os, re, secrets, sys, threading, time, urllib.error, urllib.parse, urllib.request, webbrowser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-VERSION = "1.11.0"
+VERSION = "1.12.2"
 UA = "rhfind/%s (a personal search helper; a few requests per search and source)" % VERSION
 CONF = os.environ.get("RHFIND_CONFIG") or os.path.join(os.path.expanduser("~"), ".config", "rhfind", "keys.json")
 HYDRA = "https://access.redhat.com/hydra/rest/search/kcs"           # the Customer Portal's own search, public results
@@ -57,6 +57,7 @@ PRODUCTS = {
 }
 # (name, label, help, secret). A secret is never shown again once saved; a setting that is not secret is.
 KEYS = (("redhat_offline_token", "Red Hat offline token", "Knowledge, documentation, errata and CVE search signed in as you, including what only your account may see. Create one at https://access.redhat.com/management/api", True),
+        ("search_api_key", "Red Hat search key", "Optional. Sent as X-API-Key with the public Customer Portal search (knowledge, documentation, errata, packages, Red Hat's suggestions), which Red Hat gives to registered applications. Not needed while your Red Hat offline token works: rhfind then searches signed in.", True),
         ("jira_email", "Atlassian e-mail address", "The address of your Jira and Confluence account (needed together with the API token).", False),
         ("jira_token", "Atlassian API token", "Jira and Confluence search signed in as you. Create one at https://id.atlassian.com/manage-profile/security/api-tokens", True),
         ("bugzilla_key", "Bugzilla API key", "Bugzilla search signed in as you. Create one at https://bugzilla.redhat.com under Preferences, API Keys.", True),
@@ -296,6 +297,10 @@ def key_health():
         else:
             out["redhat_offline_token"] = {"ok": False, "text": ("Red Hat's sign-in is asking rhfind to slow down; check again later." if code == 429 else
                                                                  "refused by Red Hat's sign-in (answer %s). It may have lapsed or been revoked: create a new one." % (code or "none"))}
+    if k.get("search_api_key"):
+        code, raw = http(HYDRA + "?" + urllib.parse.urlencode([("q", "rhfind"), ("rows", 1), ("fq", "documentKind:(Solution)")]), search_key())
+        out["search_api_key"] = {"ok": code == 200, "text": "the public search answers with it." if code == 200 else
+                                 "Red Hat's search is asking rhfind to slow down; check again later." if code == 429 else "the public search refused it (answer %s)." % (code or "none")}
     auth = atlassian_auth()
     if auth:
         code, raw = http(JIRA + "/rest/api/3/myself", auth)
@@ -937,9 +942,39 @@ def ids_in(text, skip=""):
     return [{"kind": k, "id": v} for k, v in out[:10]]
 
 
+TOKEN_FILE = os.environ.get("RHFIND_REDHAT_TOKEN_FILE", "")   # a Red Hat offline token kept in a file of its own: for a copy that reads no keys file
+
+
+def file_token():
+    """The offline token in RHFIND_REDHAT_TOKEN_FILE, or ''. Read each time, so a renewed token needs no restart."""
+    if not TOKEN_FILE:
+        return ""
+    try:
+        with open(TOKEN_FILE) as f:
+            return f.read().strip()
+    except OSError:
+        return ""
+
+
+SEARCH_KEY_FILE = os.environ.get("RHFIND_SEARCH_KEY_FILE", "")   # the search key in a file of its own, the same way
+NEEDS_KEY = "Red Hat's public search answers only with a search key or a sign-in. Add your Red Hat offline token or a search key under Keys, or open the same search on the site."
+
+
+def search_key():
+    """{"X-API-Key": key} for the public Customer Portal search when a key is set (Keys, or RHFIND_SEARCH_KEY_FILE), else {}."""
+    k = keys().get("search_api_key") or ""
+    if not k and SEARCH_KEY_FILE:
+        try:
+            with open(SEARCH_KEY_FILE) as f:
+                k = f.read().strip()
+        except OSError:
+            k = ""
+    return {"X-API-Key": k} if k else {}
+
+
 def access_token():
     """Offline token -> a short-lived access token (kept in memory only). Returns (token or None, note)."""
-    off = keys()["redhat_offline_token"]
+    off = keys()["redhat_offline_token"] or file_token()
     if not off:
         return None, ""
     with _lock:
@@ -1211,9 +1246,31 @@ def doc_parts(title, prods, dver):
     return guide, section.strip()
 
 
+# The Customer Portal's firewall answers 403 to a search that holds some file paths (seen: a path under /var/log).
+# A path is never dropped: it is sent as its words (the search splits a path at its slashes anyway, so the same
+# documents match). Paths known to be refused go as words at once; any other path only after a 403.
+REFUSED_PATH = re.compile(r"['\"`(\[]*/var/log/[\w.+/-]*['\"`)\].,;:]*$")
+ANY_PATH = re.compile(r"['\"`(\[]*/?(?:[\w.+-]+/){2,}[\w.+-]*['\"`)\].,;:]*$")
+
+
+def unpath(s, rx):
+    """The search with every word that is such a path written as its words. Returns (search, the paths changed)."""
+    words, changed = [], []
+    for w in s["words"]:
+        if rx.match(w):
+            changed.append(w)
+            words += [x for x in re.split(r"[/'\"`()\[\],;:]+", w) if x]
+        else:
+            words.append(w)
+    return (dict(s, words=words), changed) if changed else (s, [])
+
+
 def portal(s, kinds, product, opts, label, raw=None, body=None):
     """The Customer Portal search for some document kinds: Solution/Article, Documentation, Errata, Cve. With body, the
     portal's matcher is asked instead (one POST: summary, description, product, version) and its documents are read the same way."""
+    left = []
+    if not raw and not s["id"]:
+        s, left = unpath(s, REFUSED_PATH)
     query = raw or (("id:%s" % s["text"]) if s["id"] and re.fullmatch(r"\d{5,9}", s["text"]) and "Solution" in kinds else q_portal(s))
     dedupe, v = "Documentation" in kinds, opts.get("ver")
     rows = ROWS * (3 if dedupe and v else 2 if dedupe else 1)       # a guide's page comes back once per version: ask for more
@@ -1240,7 +1297,11 @@ def portal(s, kinds, product, opts, label, raw=None, body=None):
             if not signed:
                 note, tok = "The signed-in search answered %s. Showing public results." % (code or "nothing"), None
         if not signed:
-            code, raw = http(SUGGEST if body else HYDRA + "?" + urllib.parse.urlencode(ps), jh, data)
+            code, raw = http(SUGGEST if body else HYDRA + "?" + urllib.parse.urlencode(ps), dict(jh, **search_key()), data)
+            if code == 401:
+                return None, NEEDS_KEY
+        if code == 403:
+            return None, "%s search answered 403: Red Hat's site refused this request. It refuses some text (a file path, a piece of code): search a part of the line." % label
         if code != 200:
             return None, "%s search answered %s" % (label, code or raw.decode("utf-8", "replace")[:100])
         try:
@@ -1249,6 +1310,14 @@ def portal(s, kinds, product, opts, label, raw=None, body=None):
         except ValueError:
             return None, "%s search gave an answer that could not be read" % label
     j, err = fetch(params)
+    if j is None and " answered 403" in err and not raw and not s["id"]:     # refused: once more with every path as its words
+        s2, more = unpath(s, ANY_PATH)
+        if more:
+            s, left = s2, left + more
+            params[0] = ("q", q_portal(s))
+            j, err = fetch(params)
+    if j is None and err == NEEDS_KEY:
+        return {"items": [], "total": 0, "auth": "not signed in", "note": NEEDS_KEY, "has_more": False, "more": "https://access.redhat.com/search/?q=%s" % urllib.parse.quote(raw or q_portal(s))}
     if j is None:
         return {"error": err}
     r = j.get("response") or {}
@@ -1334,6 +1403,8 @@ def portal(s, kinds, product, opts, label, raw=None, body=None):
                 "more": "https://access.redhat.com/search/?q=%s" % urllib.parse.quote(body["summary"]), "products": []}
     facets = (j.get("facet_counts") or {}).get("facet_fields", {}).get("standard_product") or []
     total = r.get("numFound", len(items))
+    if left and opts.get("plain"):
+        note = (note + " " if note else "") + "Red Hat's site refuses a search that holds this file path, so it was searched as its words: %s." % " ".join(left)
     return {"items": items, "total": total, "auth": "signed in as you" if signed else "public results", "note": note, "has_more": (opts["page"] + 1) * rows < total,
             "more": "https://access.redhat.com/search/?q=%s" % urllib.parse.quote(raw or q_portal(s)), "products": [[facets[i], facets[i + 1]] for i in range(0, len(facets) - 1, 2)][:10]}
 
@@ -1361,6 +1432,8 @@ def suggest(q, product, exact, opts):
     if "error" in r:                                      # this matcher has no published interface: it may change or go quiet without notice
         return {"items": [], "total": 0, "auth": "public results", "has_more": False, "words": words,
                 "unavailable": "Red Hat's matcher is not answering right now. The other cards are not affected."}
+    if r.get("auth") == "not signed in":                  # the public matcher wants a search key or a sign-in: say only that
+        return dict(r, words=words)
     if "error" not in r:
         told = " and ".join(x for x in (prod, ("release " + mine_of(v)) if v else "") if x)
         r["note"] = " ".join(x for x in ("Red Hat's own matcher, given the text%s. Its order is Red Hat's." % ((", " + told) if told else "; type a release or narrow by product to tell it more"), r.get("note")) if x)
@@ -1388,6 +1461,29 @@ def cve(s, opts):
         its.append({"title": "%s: %s" % (f.get("advisory"), f.get("product_name")), "url": "https://access.redhat.com/errata/%s" % f.get("advisory"),
                     "meta": " \u00b7 ".join(x for x in ("fixed in " + str(f.get("package") or "?"), str(f.get("release_date") or "")[:10]) if x), "snippet": "", "ids": []})
     return {"items": its, "total": len(its), "auth": "public results", "note": "", "more": "https://access.redhat.com/security/cve/%s" % q.lower()}
+
+
+def release_of(v):
+    """What Jira's own version entry says about a fix version: " (released 2026-11-10)" when it is marked released,
+    " (planned 2027-01-20)" when it is not and carries a date still ahead; otherwise ''. An entry that is not marked
+    released says nothing certain (a stream name such as 6.16.z never is, and old entries are often left unmarked)."""
+    day = str(v.get("releaseDate") or "")[:10]
+    if v.get("released"):
+        return " (released%s)" % (" " + day if day else "")
+    if day and day > time.strftime("%Y-%m-%d"):
+        return " (planned %s)" % day
+    return ""
+
+
+def bz_jira(b):
+    """The Jira issues that continue a Bugzilla bug: Red Hat moved its product bugs to Jira and links the issue on the
+    bug as "Red Hat Issue Tracker"."""
+    out = []
+    for e in b.get("external_bugs") or []:
+        ty, ident = e.get("type") or {}, str(e.get("ext_bz_bug_id") or "")
+        if ident and ID_JIRA.fullmatch(ident) and (str(ty.get("description") or "") == "Red Hat Issue Tracker" or re.search(r"issues\.redhat\.com|atlassian\.net", str(ty.get("url") or ""))) and ident not in out:
+            out.append(ident)
+    return out
 
 
 def jira(s, product, opts):
@@ -1451,7 +1547,7 @@ def jira(s, product, opts):
         st = (f.get("status") or {}).get("name") or ""
         res = (f.get("resolution") or {}).get("name") or ""
         fixes = [x.get("name", "") for x in f.get("fixVersions") or []]
-        fix = ", ".join(fixes)
+        fix = ", ".join(x.get("name", "") + release_of(x) for x in f.get("fixVersions") or [])
         aff = ", ".join(x.get("name", "") for x in f.get("versions") or [])
         vnote = "" if NOT_FIXED.search(res) else fix_label(fixes, opts.get("ver"), bool(res))
         linked = " ".join((l.get("inwardIssue") or l.get("outwardIssue") or {}).get("key", "") for l in f.get("issuelinks") or [])
@@ -1469,7 +1565,7 @@ def jira(s, product, opts):
 def bugzilla(s, product, opts):
     k = keys()
     auth = {"Authorization": "Bearer " + k["bugzilla_key"]} if k["bugzilla_key"] else {}
-    fields = "id,summary,status,resolution,product,component,last_change_time,fixed_in,version,target_release"
+    fields = "id,summary,status,resolution,product,component,last_change_time,fixed_in,version,target_release,external_bugs"
     text = q_portal(s)
     if s["id"] and re.fullmatch(r"\d{5,8}", s["text"]):
         url = "%s/rest/bug/%s?include_fields=%s" % (BZ, s["text"], fields)
@@ -1539,8 +1635,8 @@ def bugzilla(s, product, opts):
               "state": str(b.get("status") or "") + (" (%s)" % b["resolution"] if b.get("resolution") else ""),
               "meta": " \u00b7 ".join(x for x in (str(b.get("product") or ""), str(b.get("component") or [""])[:40].strip("[]'"),
                                                  ("reported against " + ", ".join(b["version"] if isinstance(b.get("version"), list) else [str(b["version"])])) if b.get("version") and b.get("version") != ["unspecified"] else "",
-                                                 ("target " + ", ".join(tr(b))) if tr(b) else "", ("fixed in " + str(b["fixed_in"])) if b.get("fixed_in") else "", "changed " + str(b.get("last_change_time") or "")[:10], tier.get(b.get("id"), "")) if x),
-              "ids": ids_in(str(b.get("summary") or "")), "vnote": vn(b)} for b in bugs[:ROWS]]
+                                                 ("target " + ", ".join(tr(b))) if tr(b) else "", ("fixed in " + str(b["fixed_in"])) if b.get("fixed_in") else "", ("continued in Jira " + ", ".join(bz_jira(b))) if bz_jira(b) else "", "changed " + str(b.get("last_change_time") or "")[:10], tier.get(b.get("id"), "")) if x),
+              "ids": ids_in(str(b.get("summary") or "") + " " + " ".join(bz_jira(b))), "vnote": vn(b)} for b in bugs[:ROWS]]
     return {"items": items, "total": opts["page"] * ROWS + len(bugs), "auth": "signed in as you" if signed else "public results", "note": note, "has_more": len(bugs) > ROWS,
             "more": "%s/buglist.cgi?quicksearch=%s" % (BZ, urllib.parse.quote(text))}
 
@@ -1928,10 +2024,11 @@ def packages(q, product, exact, opts):
     tok, note = access_token()
 
     def fetch(params):
-        url = (API if tok else HYDRA) + "?" + urllib.parse.urlencode(params)
-        code, body = http(url, {"Authorization": "Bearer " + tok} if tok else {})
-        if tok and code != 200:
-            code, body = http(HYDRA + "?" + urllib.parse.urlencode(params))
+        code, body = http(API + "?" + urllib.parse.urlencode(params), {"Authorization": "Bearer " + tok}) if tok else (0, b"")
+        if not tok or code != 200:
+            code, body = http(HYDRA + "?" + urllib.parse.urlencode(params), search_key())
+        if code == 401:
+            return None, NEEDS_KEY
         if code != 200:
             return None, "Packages search answered %s" % (code or body.decode("utf-8", "replace")[:100])
         try:
@@ -2576,7 +2673,7 @@ if __name__ == "__main__":
             pass
         sys.exit("rhfind: cannot listen on port %d (%s). Try --port with another number." % (a.port, e))
     url = "http://127.0.0.1:%d" % a.port
-    print("rhfind %s on %s%s   (Ctrl-C to stop)" % (VERSION, url, "  [public results only, no keys]" if PUBLIC else ""))
+    print("rhfind %s on %s%s   (Ctrl-C to stop)" % (VERSION, url, ("  [no Keys page; Red Hat searches signed in from the token file]" if file_token() else "  [public results only, no keys]") if PUBLIC else ""))
     sys.stdout.flush()
     if not a.no_open:
         threading.Timer(0.5, lambda: webbrowser.open(url)).start()
