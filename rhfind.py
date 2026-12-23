@@ -37,7 +37,7 @@ import argparse, base64, colorsys, datetime, hmac, json, os, re, secrets, sys, t
 import functools
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-VERSION = "1.39.0"
+VERSION = "1.41.0"
 UA = "rhfind/%s (a personal search helper; a few requests per search and source)" % VERSION
 CONF = os.environ.get("RHFIND_CONFIG") or os.path.join(os.path.expanduser("~"), ".config", "rhfind", "keys.json")
 HYDRA = "https://access.redhat.com/hydra/rest/search/kcs"           # the Customer Portal's own search, public results
@@ -6921,6 +6921,189 @@ def check_cves(items, idx, repos, release=""):
     return out, ""
 
 
+_pv = {}                                                  # (product, version, typed, text) -> (time, answer)
+_pvb = {}                                                 # (repositories asked, release, package name) -> (time, its builds)
+PV_SHOW = 40
+PV_ARCH = re.compile(r"(?<![a-z0-9])(x86_64|aarch64|ppc64le|s390x|ppc64|s390|i386|ia64|riscv64)(?![a-z0-9])")
+PV_ORDER = ("x86_64", "aarch64", "ppc64le", "s390x")
+pv_arches = lambda xs: sorted(set(xs), key=lambda a: (PV_ORDER.index(a) if a in PV_ORDER else len(PV_ORDER), a))
+pv_evr = lambda e: (int(e.split(":", 1)[0]) if ":" in e else 0, rpm_key(e.split(":", 1)[-1]))
+
+
+def pv_builds(names, ask, release, el):
+    """Every build the repositories hold of these packages, on any architecture: {name: [[epoch:version-release, erratum,
+    "EUS" or "", [architectures]], ...] newest first, or [] when they hold none}. The service calls every build newer than
+    a made-up build 0-0, so one question names them all; a package of a module stream (httpd in RHEL 8) is not named
+    that way and is looked up by its name."""
+    key, now, out = (tuple(sorted(ask)), release), time.time(), {}
+    todo = [n for n in names if not (key + (n,) in _pvb and now - _pvb[key + (n,)][0] < 3600)]
+    fake = lambda n: "%s-0-0.el%d.noarch" % (n, el or 9)
+
+    def newer(part):
+        body = {"package_list": [fake(n) for n in part], "repository_list": sorted(ask)}
+        if release:
+            body["releasever"] = release
+        return check_ask("updates", body).get("update_list") or {}
+    got = {}
+    for part, ans in check_each(todo, 14, newer, 3):
+        for n in part:
+            b = {}
+            for x in (ans.get(fake(n)) or {}).get("available_updates") or []:
+                m = re.fullmatch(r"(?:0:)?(.+)\.([^.]+)", str(x.get("evra") or ""))
+                if m:
+                    e = b.setdefault(m.group(1), ["", "", set()])
+                    e[0] = e[0] or str(x.get("erratum") or "")
+                    e[1] = e[1] or ("EUS" if re.search(r"-(?:%s)-" % CHECK_EXT, str(x.get("repository") or "")) else "")
+                    e[2].add(m.group(2))
+            got[n] = b
+    left = [n for n in todo if not got.get(n)][:15]
+    if left:
+        try:
+            tree = check_ask("pkgtree", {"package_name_list": left, "return_repositories": True, "return_errata": True, "return_summary": False}, 60).get("package_name_list") or {}
+        except NoPackages:
+            tree = {}
+        for n in left:
+            for x in tree.get(n) or []:
+                pa = nevra_parts(n, x.get("nevra"))
+                if pa and any(q.get("label") in ask and (not release or q.get("releasever") == release) for q in x.get("repositories") or []):
+                    e = got[n].setdefault(("%d:" % pa[0] if pa[0] else "") + pa[1], [next((str(y.get("name") or "") for y in x.get("errata") or []), ""), "", set()])
+                    e[2].add(pa[2])
+    for n in todo:
+        builds = [[evr, e[0], e[1], pv_arches(e[2])] for evr, e in sorted(got.get(n, {}).items(), key=lambda kv: pv_evr(kv[0]), reverse=True)]
+        _pvb[key + (n,)] = (now, builds)
+    while len(_pvb) > 4000:
+        _pvb.pop(next(iter(_pvb)))
+    return {n: _pvb[key + (n,)][1] for n in names}
+
+
+_pva = {}                                                 # (product, version, typed, package name) -> the architectures it is built for there
+
+
+_pvs = {}                                                 # (product, version, typed) -> (time, its scope)
+
+
+def pv_scope(product, version, typed):
+    """What "the packages of this product version" means: its repositories on each architecture, and for a RHEL minor
+    release the release they are asked at. {"error": ...} when that cannot be told. Worked out once in ten minutes."""
+    k = (product, version, typed)
+    if k in _pvs and time.time() - _pvs[k][0] < 600:
+        return _pvs[k][1]
+    sc = pv_scope_now(product, version, typed)
+    if not sc.get("error"):
+        _pvs[k] = (time.time(), sc)
+        while len(_pvs) > 300:
+            _pvs.pop(next(iter(_pvs)))
+    return sc
+
+
+def pv_scope_now(product, version, typed):
+    life, _, note, _ = rel_page("life", rel_life, False)
+    p = rel_product(life, product, typed or version) if life else None
+    if not p:
+        return {"error": "Red Hat's life-cycle list did not answer, so the product of this page is not known. " + (note or "")}
+    nums = re.findall(r"\d+", typed or "") or re.findall(r"\d+", version or "")
+    data, _, _ = rel_rp_index()
+    if p["name"] in RHEL_LISTS:
+        if not nums or int(nums[0]) < 8:
+            return {"error": "rhfind searches the packages of RHEL 8 and later."}
+        el, minor = int(nums[0]), len(nums) > 1
+        arches = pv_arches(m.group(1) for l, ps in (data or {}).get("rows") or [] for m in [re.fullmatch(r"rhel-%d-for-(\w+)-baseos-rpms" % el, l)] if m) or list(PV_ORDER)
+        by = {a: ["rhel-%d-for-%s-%s-rpms" % (el, a, x) for x in ("baseos", "appstream")] for a in arches}
+        return {"scope": "RHEL " + ".".join(nums[:2]), "el": el, "release": "%d.%s" % (el, nums[1]) if minor else "", "arches": arches, "by": by,
+                "ask": {a: ls + ([l.replace("-rpms", "-eus-rpms") for l in ls] if minor else []) for a, ls in by.items()}}
+    vnum = (re.search(r"\d+(?:\.\d+)*", version or "") or [""])[0]
+    test = scope_labels(p["name"], vnum)
+    if test is None or data is None:
+        return {"error": "Red Hat's list of repositories did not answer, so the repositories of this version are not known."}
+    labels = [l for l, ps in data["rows"] if not CHECK_SKIP.search(l) and not re.search(r"-(?:%s)-" % CHECK_EXT, l) and test([l, "", ""])][:80]
+    short = p["name"].replace("Red Hat ", "")
+    els = {m.group(1) for l in labels for m in [re.search(r"(?:rhel|el)-?(\d+)", l)] if m}
+    by = {}
+    for l in labels:
+        by.setdefault((PV_ARCH.search(l) or [0, "x86_64"])[1], []).append(l)
+    return {"scope": version.replace("Red Hat ", "") if short in version else "%s %s" % (short, version), "el": int(next(iter(els))) if len(els) == 1 else 0, "release": "",
+            "arches": pv_arches(by), "by": by, "ask": by}
+
+
+def pv_held(sc, names, size=250):
+    """Which of these names the version's repositories hold, and on which architectures: {name: [architecture, ...]}."""
+    where = {l: a for a, ls in sc["by"].items() for l in ls}
+    out = {}
+    for part, got in check_each(names, size, lambda part: check_ask("package_names/rpms", {"rpm_name_list": part, "content_set_list": sorted(where)}).get("rpm_name_list") or {}, 100):
+        for n in part:
+            if got.get(n):
+                out[n] = pv_arches(where[l] for l in got[n] if l in where)
+    return out
+
+
+def rel_pkg_find(product, version, typed, q):
+    """The packages of one product version with this text in their name, and the architectures each is built for there.
+    The names come from the list this program carries; Red Hat's package service says which of them the version's
+    repositories hold. Their builds are asked for afterwards (rel_pkg_builds), so this answer is quick."""
+    q = " ".join(str(q or "").split())
+    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._+-]{1,80}", q):
+        return {"error": "Part of a package name: two letters or more, without spaces."}
+    k = (product, version, typed, q.lower())
+    if k in _pv and time.time() - _pv[k][0] < 600:
+        return _pv[k][1]
+    sc = pv_scope(product, version, typed)
+    if sc.get("error"):
+        return sc
+    if not sc["by"]:
+        return {"scope": sc["scope"], "packages": [], "total": 0, "note": "Red Hat's list of repositories names no package repository for %s." % sc["scope"]}
+    d = names_list()                                         # without the list of names only a whole name is found
+    ix = names_with(q, sc["el"], "debug" in q.lower())[:1800] if d else []
+    names, summ = ([d["n"][i] for i in ix], {d["n"][i]: d["s"][i] for i in ix}) if d else ([q], {})
+    got, at, step = {}, 0, 180                                # likeliest names first: no need to ask about 1,800 to show 40
+    while at < len(names) and len(got) <= PV_SHOW:
+        got.update(pv_held(sc, names[at:at + step], 60 if not at else 250))
+        at, step = at + step, 750
+    held = [n for n in names if n in got]
+    for n in held:
+        _pva[(product, version, typed, n)] = got[n]
+    while len(_pva) > 20000:
+        _pva.pop(next(iter(_pva)))
+    out = {"scope": sc["scope"], "arches": sc["arches"], "total": len(held) if at >= len(names) else 0, "cut": len(held) > PV_SHOW, "asof": time.strftime("%Y-%m-%d"), "whole": not d, "minor": bool(sc["release"]),
+           "packages": [{"n": n, "t": summ.get(n, ""), "a": [] if got[n] == sc["arches"] else got[n]} for n in held[:PV_SHOW]]}
+    _pv[k] = (time.time(), out)
+    while len(_pv) > 200:
+        _pv.pop(next(iter(_pv)))
+    return out
+
+
+def rel_pkg_builds(product, version, typed, names, full=False):
+    """The builds of some packages in one product version: {name: {"b": newest, "c": how many, "builds": [...]} or None when
+    the version holds none}. Quick (not full): asked on one architecture of each package, for the newest build and the
+    count. Full: every architecture, each build with the architectures it is on when that is not all of the package's."""
+    names = [n for n in dict.fromkeys(names) if re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._+-]{0,150}", n)][:12]
+    sc = pv_scope(product, version, typed)
+    if sc.get("error"):
+        return sc
+    miss = [n for n in names if (product, version, typed, n) not in _pva]
+    if miss:
+        for n, a in pv_held(sc, miss).items():
+            _pva[(product, version, typed, n)] = a
+    on = {n: _pva.get((product, version, typed, n)) or [] for n in names}
+    out = {n: None for n in names}
+    if full:
+        ask = sorted({l for n in names for a in on[n] for l in sc["ask"].get(a, [])})
+        for n, builds in (pv_builds([n for n in names if on[n]], ask, sc["release"], sc["el"]) if ask else {}).items():
+            if builds:
+                mine = set(on[n])
+                out[n] = {"b": builds[0][0], "c": len(builds), "m": any(".module" in b[0] for b in builds),
+                          "builds": [[b[0], b[1], b[2], [] if not (set(b[3]) & mine) or set(b[3]) & mine == mine else [a for a in b[3] if a in mine]] for b in builds[:60]]}
+        return {"builds": out}
+    first = {}
+    for n in names:
+        if on[n]:
+            first.setdefault(on[n][0], []).append(n)
+    for a, part in first.items():
+        for n, builds in pv_builds(part, sc["ask"][a], sc["release"], sc["el"]).items():
+            if builds:
+                out[n] = {"b": builds[0][0], "c": len(builds)}
+    return {"builds": out}
+
+
 def check_best(reps, el, arch):
     """The repository a build is most plainly from: its RHEL's own BaseOS or AppStream for this architecture first."""
     return sorted(reps, key=lambda r: (not re.fullmatch(r"rhel-%s-for-%s-(?:baseos|appstream)-rpms" % (el, re.escape(arch)), r[0]), bool(re.search(r"-(?:%s)-" % CHECK_EXT, r[0])),
@@ -7041,6 +7224,11 @@ def pkg_check(text, product, version, typed):
         cve_repos, cve_rel = mine, ""
     for k in inside:
         rows[k]["st"] = "behind" if k in new else "ok"
+        if k not in new and ".module" in items[k][2]:
+            rows[k]["say"] = "a build of a module stream: newer builds of the stream are not looked up"
+    mods = sum(1 for k in inside if k not in new and ".module" in items[k][2])
+    if mods:
+        notes.append("%d package%s from module streams: rhfind does not look up newer builds for %s, so \"current\" is not confirmed there." % (mods, " is" if mods == 1 else "s are", "it" if mods == 1 else "them"))
     for k in other:
         best = check_best(held[k], el, arch)
         rows[k]["st"] = "other"
@@ -7405,6 +7593,8 @@ a{color:#0066cc;text-decoration:none}a:hover{text-decoration:underline}
 .rsh{padding:7px 0;border-bottom:1px solid #f0f0f0;font-size:13.5px}.rsh:last-child{border-bottom:0}.rsh .dim{font-size:12.5px;margin:2px 0 6px;line-height:1.45}.rsm td{border-bottom:1px solid #f0f0f0}.rsm td:first-child{white-space:nowrap;padding-right:18px}.rlwt.rsm td:last-child{white-space:normal;overflow-wrap:anywhere;line-height:1.6}
 .rse{padding:6px 0;border-bottom:1px solid #f0f0f0;font-size:13px;line-height:1.4}.rse .dim{font-size:12px}.rse-critical{background:#c9190b;color:#fff}.rse-important{background:#fde3df;color:#8f1a10}.rse-moderate{background:#fff4e5;color:#7a4a00}#rse{font:inherit;font-size:12.5px;padding:3px 6px;border:1px solid #b8bbbe;border-radius:6px;max-width:60%;background:inherit;color:inherit}
 .pkbar{margin-bottom:14px}
+.rvk0{font-size:12.5px}#rs-pkcheck .rvh{margin-top:12px;margin-bottom:6px}#rs-pkcheck #pkchk:not(:empty){margin-bottom:4px}
+.pvr{border-bottom:1px solid #eee;padding:4px 0;font-size:13px}.pvr summary{cursor:pointer;overflow-wrap:anywhere}.pvr summary .dim{font-size:12px}.pvn{float:right;margin-left:10px}.pva{font-size:11px;background:#fff1d6;color:#8a5a00;border-radius:8px;padding:0 6px;white-space:nowrap}.pvb{padding:4px 0 6px 16px}.pvl{display:flex;gap:6px;align-items:baseline;padding:1px 0;font-size:12px}.pvall{font-size:12px}
 .rpkc{display:flex;flex-wrap:wrap;align-items:center;gap:8px;font-size:12.5px}.rpkc .rbtn{font-weight:600}#rs-packages .rpkc{margin-bottom:4px}#rs-packages #pkchk:not(:empty){margin-bottom:10px}
 .pkc{padding:10px 0 2px}
 .pkc textarea{display:block;width:100%;height:112px;box-sizing:border-box;padding:7px 9px;border:1px solid #b8bbbe;border-radius:6px;background:#fff;color:#151515;font:12px ui-monospace,Menlo,Consolas,monospace;resize:vertical}
@@ -8006,7 +8196,7 @@ function pkAbout(el,n,b,a){if(!el)return;fetch('api/pkgabout?n='+encodeURICompon
   if(d.length<=cut+80){el.textContent=d;return}var s=d.slice(0,cut).replace(/\s+\S*$/,'');el.innerHTML=E(s)+'... <a href="#">more</a>';el.querySelector('a').onclick=function(e){e.preventDefault();e.stopPropagation();el.textContent=d}}).catch(function(){})}
 function pkBox(s){var b=$('pkb');if(!b)return;var key=s?s.p+'|'+(s.v||''):'';if(b._k===key)return;b._k=key;PKSEQ++;
  var sh=s?s.p.replace(/^Red Hat /,''):'',num=s?(String(s.v||'').match(/\d+(?:\.\d+)*/)||[''])[0]:'',old=$('pkq')?$('pkq').value:'';
- var op=(s&&num?[['v',sh+' '+num]]:[]).concat(s?[['p',sh+(num?', every version':'')]]:[],[['a','all products']]);
+ var op=s&&s.chk!==undefined?[['a','all products']]:(s&&num?[['v',sh+' '+num]]:[]).concat(s?[['p',sh+(num?', every version':'')]]:[],[['a','all products']]);     /* on the Release tab this box is for all products; a version's own card searches that version */
  b.innerHTML='<div class="rcard pkbar"><div class="rcb"><b>Packages</b><input type="text" id="pkq" autocomplete="off" placeholder="package name: openssl, pulpcore-selinux" value="'+E(old)+'"><label class="dim" for="pks">in</label><select id="pks">'+op.map(function(o){return '<option value="'+o[0]+'">'+E(o[1])+'</option>'}).join('')+'</select><button type="button" class="rbtn" id="pkgo">Look up</button></div><div id="pkout"></div></div>';
  PKS=s&&s.chk?s:null;
  var go=function(){pkLook(s,num,sh)};$('pkgo').onclick=go;$('pkq').onkeydown=function(e){if(e.key==='Enter'){e.preventDefault();go()}};sugg($('pkq'),go);$('pks').onchange=function(){if($('pkq').value.trim())go()}}
@@ -8015,8 +8205,35 @@ var PKC=null,PKCF='',PKCN=40,PKCSEQ=0,PKOPEN=0,PKS=null,PKCTX='';
 /* a pasted package list against the version of the page, in that version's own package card: which builds are part of it, which are
    behind, what newer ones fix. The pasted text stays in this page only, so another version can be checked without pasting again. */
 function pkChkHead(scope){return '<div class="rpkc"><button type="button" class="rbtn" id="rpkchk" aria-expanded="false" title="is every package of a system part of '+E(scope)+', and is it the newest build there?">Check a package list against '+E(scope)+'</button><span class="dim">paste the output of rpm -qa from a system</span></div><div id="pkchk"></div>'}
-function relChkCard(s){return '<div class="rcard" id="rs-pkcheck"><div class="rch"><b>'+E(s.title)+'</b></div><div class="rcb">'+pkChkHead(s.chk.scope)+'</div></div>'}
-function pkChkBind(){var b=$('rpkchk');if(!b)return;b.onclick=function(){PKOPEN=PKOPEN?0:1;if(!PKOPEN){PKCSEQ++;$('pkchk').innerHTML='';b.setAttribute('aria-expanded','false')}else pkChkBox(1)};if(PKOPEN&&!$('pkct'))pkChkBox(0)}
+function relChkCard(s){return '<div class="rcard" id="rs-pkcheck"><div class="rch"><b>'+E(s.title)+'</b><span class="dim" id="rvsrc"></span></div><div class="rcb">'+pkChkHead(s.chk.scope)+'<div class="rvh">Search the packages of '+E(s.chk.scope)+'</div><input type="text" class="rsq" id="rvq" autocomplete="off" placeholder="part of a package name: openssl, kernel, httpd..." data-scope="'+E(s.chk.scope)+'"><div id="rvk" class="dim rvk0">Only the packages of '+E(s.chk.scope)+' are searched here. The Packages box at the top searches every product.</div></div></div>'}
+/* the search of a version's own card: the packages of that product version with the text in their name, each with its builds there */
+var RVSEQ=0,RVT=0;
+function relPvFind(){var q=$('rvq'),o=$('rvk');if(!q||!o||!PKS)return;var x=q.value.trim(),me=++RVSEQ,S=PKS,A='product='+encodeURIComponent(S.p)+'&version='+encodeURIComponent(S.ver)+'&typed='+encodeURIComponent(S.typed);clearTimeout(RVT);
+ if(x.length<2){o.className='dim rvk0';o.textContent=x?'Two letters or more.':'Only the packages of '+q.getAttribute('data-scope')+' are searched here. The Packages box at the top searches every product.';return}
+ o.className='dim rvk0';o.textContent='searching the packages of '+q.getAttribute('data-scope')+'...';
+ var er=function(e){return e?'<a target="_blank" rel="noopener" href="https://access.redhat.com/errata/'+E(e)+'">'+E(e)+'</a>':''},row=function(n){return [].find.call($('rvk').querySelectorAll('details.pvr'),function(d){return d.getAttribute('data-n')===n})};
+ fetch('api/relpkfind?'+A+'&q='+encodeURIComponent(x)).then(function(r){return r.json()}).then(function(j){if(me!==RVSEQ||!$('rvk'))return;var o=$('rvk'),P=j.packages||[];
+  if(j.error||!P.length){o.className='dim rvk0';o.textContent=j.error||j.note||(j.whole?'No package of '+(j.scope||'this version')+' is named "'+x+'". This copy of rhfind has no list of package names, so only a whole name is found.':'No package of '+(j.scope||'this version')+' has "'+x+'" in its name.');return}
+  var left=P.length,head=function(){var h=$('rvn');if(h)h.textContent=left+' package'+(left===1?'':'s')+' of '+j.scope+(j.cut?', the first '+(j.total?'of '+j.total.toLocaleString()+' names':'matches')+': type more of the name':'')+(j.whole?'. This copy of rhfind has no list of package names, so only a whole name is found.':'')};o.className='';
+  o.innerHTML='<div class="dim pkcn" id="rvn"></div>'+P.map(function(p){return '<details class="pvr" data-n="'+E(p.n)+'"><summary><b>'+E(p.n)+'</b>'+(p.t?' <span class="dim">'+E(p.t)+'</span>':'')+'<span class="pvn dim">...</span>'+((p.a||[]).length?' <span class="pva" title="the architectures this package is built for in '+E(j.scope)+'">'+E(p.a.join(', '))+' only</span>':'')+'</summary><div class="pvb"><div class="dim pvl">reading its builds...</div></div></details>'}).join('')+
+   '<div class="dim pkcn">From Red Hat\'s package service (VMaaS), read '+E(j.asof)+'. Every architecture of '+E(j.scope)+': '+E((j.arches||[]).join(', '))+'.</div>';head();
+  /* every build of one package, on every architecture, when it is opened */
+  [].forEach.call(o.querySelectorAll('details.pvr'),function(d){d.addEventListener('toggle',function(){if(!d.open||d._f)return;d._f=1;var n=d.getAttribute('data-n');
+    fetch('api/relpkbuilds?'+A+'&full=1&n='+encodeURIComponent(n)).then(function(r){return r.json()}).then(function(k){if(!d.isConnected)return;var p=(k.builds||{})[n],b=d.querySelector('.pvb');
+     if(k.error||!p){b.innerHTML='<div class="dim pvl">'+E(k.error||'No build of it in '+j.scope+'.')+'</div>';d._f=k.error?0:1;return}
+     b.innerHTML=(p.m?'<div class="dim pvl">Builds of module streams; the newest of any stream is first.</div>':'')+p.builds.map(function(x,i){return '<div class="pvl"><span class="pkb">'+E(x[0])+'</span>'+(x[2]?' <span class="dim" title="from the Extended Update Support repositories of this minor release">'+E(x[2])+'</span>':'')+(i?'':' <span class="dim">newest</span>')+((x[3]||[]).length?' <span class="pva" title="this build is on these architectures only">'+E(x[3].join(', '))+'</span>':'')+'<span class="pkrr">'+er(x[1])+'</span></div>'}).join('')+
+      (p.c>p.builds.length?'<div class="dim pvl">and '+(p.c-p.builds.length)+' older builds</div>':'')+'<a href="#" class="pvall">every build of '+E(n)+' in all products</a>';
+     b.querySelector('a.pvall').onclick=function(e){e.preventDefault();pkTop(n)}}).catch(function(){d._f=0;if(d.isConnected)d.querySelector('.pvb').innerHTML='<div class="dim pvl">rhfind did not answer.</div>'})})});
+  /* the newest build of each, eight packages a request and three requests at a time; a package with no build in this minor release leaves the list */
+  var Q=[],at=0,run=0,next=function(){while(run<3&&at<Q.length){(function(part){run++;fetch('api/relpkbuilds?'+A+'&n='+encodeURIComponent(part.join(','))).then(function(r){return r.json()}).then(function(k){if(me!==RVSEQ||!$('rvk'))return;
+     part.forEach(function(n){var d=row(n);if(!d)return;var p=k.error?0:(k.builds||{})[n],s=d.querySelector('.pvn');if(k.error){s.textContent='';return}if(!p){d.remove();left--;return}s.className='pvn';s.innerHTML='<span class="pkb">'+E(p.b)+'</span>'+(p.c>1?' <span class="dim">+'+(p.c-1)+'</span>':'')});
+     head();if(!left){$('rvk').className='dim rvk0';$('rvk').textContent='The repositories hold packages with "'+x+'" in the name, but no build of them in '+j.scope+'.'}}).catch(function(){}).then(function(){run--;next()})})(Q[at++])}};
+  for(var i=0;i<P.length;i+=8)Q.push(P.slice(i,i+8).map(function(p){return p.n}));next()}).catch(function(){if(me===RVSEQ&&$('rvk')){$('rvk').className='dim rvk0';$('rvk').textContent='rhfind did not answer.'}})}
+function pkTop(n){$('pkq').value=n;$('pkgo').click();$('pkq').scrollIntoView({block:'center',behavior:'smooth'})}
+/* a package named in a check: shown in the search of the version's own card when it is part of the version, else in the box for all products */
+function pkHere(n,st){if(st!=='ok'&&st!=='behind')return pkTop(n);if($('rvq')){$('rvq').value=n;relPvFind();$('rvq').scrollIntoView({block:'center',behavior:'smooth'})}else if(!relPkShow(n))pkTop(n)}
+function pkChkBind(){var v=$('rvq');if(v&&!v._b){v._b=1;v.oninput=function(){clearTimeout(RVT);if(v.value.trim().length>=3)RVT=setTimeout(relPvFind,700)};v.onkeydown=function(e){if(e.key==='Enter'){e.preventDefault();relPvFind()}}}
+ var b=$('rpkchk');if(!b)return;b.onclick=function(){PKOPEN=PKOPEN?0:1;if(!PKOPEN){PKCSEQ++;$('pkchk').innerHTML='';b.setAttribute('aria-expanded','false')}else pkChkBox(1)};if(PKOPEN&&!$('pkct'))pkChkBox(0)}
 function pkChkKey(){return PKS?PKS.p+'|'+PKS.ver+'|'+PKS.typed:''}
 function pkChkBox(focus){var c=$('pkchk');if(!c||!PKS)return;$('rpkchk').setAttribute('aria-expanded','true');
  c.innerHTML='<div class="pkc"><textarea id="pkct" spellcheck="false" aria-label="package list" placeholder="Paste the output of  rpm -qa  here: one package to a line, like bash-5.1.8-9.el9.x86_64"></textarea><div class="pkcb"><button type="button" class="rbtn p" id="pkcgo">Check</button><span class="dim">The package names and versions go to Red Hat\'s package service. rhfind keeps nothing of the list.</span></div><div id="pkcr"></div></div>';
@@ -8034,13 +8251,13 @@ function pkChkDraw(){var j=PKC,o=$('pkcr');if(!j||!o)return;var C=j.counts,L={of
   '<div class="pkcf"><a href="#" class="st st-no'+(PKCF?'':' pkon')+'" data-f="">All '+j.total.toLocaleString()+'</a>'+keys.map(function(k){return '<a href="#" class="st '+cls[k]+(PKCF===k?' pkon':'')+'" data-f="'+k+'">'+E(L[k])+' '+C[k].toLocaleString()+'</a>'}).join('')+'</div><div class="pkcl">'+
   rows.slice(0,PKCN).map(function(r,i){var nc=r.ncve||0,fix=[er(r.err),nc?'<a href="#" class="pkcc" data-i="'+i+'">'+nc+' CVE'+(nc===1?'':'s')+'</a>':''].filter(Boolean).join(' &middot; '),
     more=[j.rhel&&r.from&&!(r.st==='off'&&r.say)?'first in '+E(r.from):'',r.say?E(r.say):'',r.top?(two?'newest for '+E(j.major):r.st==='other'?'newest in its repository':'newest')+': <span class="pkb">'+E(r.top)+'</span>':''].filter(Boolean).join(' &middot; ');
-   return '<div class="pkr"><div class="pkr1"><span class="st '+cls[r.st]+'">'+E(W[r.st])+'</span><a href="#" class="pkcp" data-n="'+E(r.n)+'" title="every build of this package">'+E(r.n)+'</a>'+(fix?'<span class="pkrr">'+fix+'</span>':'')+'</div>'+
+   return '<div class="pkr"><div class="pkr1"><span class="st '+cls[r.st]+'">'+E(W[r.st])+'</span><a href="#" class="pkcp" data-n="'+E(r.n)+'" data-st="'+E(r.st)+'" title="the builds of this package">'+E(r.n)+'</a>'+(fix?'<span class="pkrr">'+fix+'</span>':'')+'</div>'+
     '<div class="pkr2">'+E(r.v)+(r.a!==j.arch&&r.a!=='noarch'?' <span class="dim">'+E(r.a)+'</span>':'')+(r.new?' &rarr; <b>'+E(r.new)+'</b>'+(r.ext?' <span class="dim" title="from the Extended Update Support repositories of this minor release">EUS</span>':''):'')+'</div>'+(more?'<div class="pkr3 dim">'+more+'</div>':'')+'<div class="pkcv" hidden></div></div>'}).join('')+'</div>'+
   (rows.length>PKCN?'<a href="#" id="pkcm" class="rmore">show all '+rows.length.toLocaleString()+'</a>':'')+'<div class="dim pkcn">From Red Hat\'s package service (VMaaS), read '+E(j.asof)+'. '+(two?'The build after the arrow is the newest one a system held at '+E(j.scope)+' can get, with Extended Update Support where the release has it. ':'')+'A build that is not found may be from another vendor, or built by hand.</div>';
  [].forEach.call(o.querySelectorAll('.pkcf a'),function(a){a.onclick=function(e){e.preventDefault();PKCF=a.getAttribute('data-f');PKCN=40;pkChkDraw()}});
  [].forEach.call(o.querySelectorAll('a.pkcc'),function(a){a.onclick=function(e){e.preventDefault();var d=a.closest('.pkr').querySelector('.pkcv'),r=rows[+a.getAttribute('data-i')];if(!d.hidden){d.hidden=true;return}d.hidden=false;
    d.innerHTML=r.cves.map(function(c){return '<a target="_blank" rel="noopener" href="https://access.redhat.com/security/cve/'+E(c)+'">'+E(c)+'</a>'}).join(' ')+(r.ncve>r.cves.length?' <span class="dim">and '+(r.ncve-r.cves.length)+' older</span>':'')}});
- [].forEach.call(o.querySelectorAll('a.pkcp'),function(a){a.onclick=function(e){e.preventDefault();$('pkq').value=a.getAttribute('data-n');$('pkgo').click();$('pkq').scrollIntoView({block:'center',behavior:'smooth'})}});
+ [].forEach.call(o.querySelectorAll('a.pkcp'),function(a){a.onclick=function(e){e.preventDefault();pkHere(a.getAttribute('data-n'),a.getAttribute('data-st'))}});
  if($('pkcm'))$('pkcm').onclick=function(e){e.preventDefault();PKCN=1e9;pkChkDraw()}}
 /* the lookup: Red Hat's package service first (each build with its repositories); the search and the errata only for what it lacks, or when it does not answer */
 function pkLook(s,num,sh){var q=$('pkq').value.trim(),sc=$('pks').value,o=$('pkout'),me=++PKSEQ;if(!q){o.innerHTML='';return}
@@ -8832,6 +9049,14 @@ class H(BaseHTTPRequestHandler):
                 self.send(200, new_errata(qs.get("product", "")))
             except Exception as e:
                 self.send(200, {"error": "The newest errata failed here: %s" % str(e)[:160]})
+        elif u.path in ("/api/relpkfind", "/api/relpkbuilds"):
+            try:
+                a = (qs.get("product", ""), qs.get("version", ""), qs.get("typed", ""))
+                self.send(200, rel_pkg_find(*a, qs.get("q", "")) if u.path == "/api/relpkfind" else rel_pkg_builds(*a, qs.get("n", "").split(","), bool(qs.get("full"))))
+            except NoPackages as e:
+                self.send(200, {"error": str(e)})
+            except Exception as e:
+                self.send(200, {"error": "The package search failed here: %s" % str(e)[:160]})
         elif u.path == "/api/relprod":
             try:
                 self.send(200, rel_side(bool(qs.get("refresh"))))
