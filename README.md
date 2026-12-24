@@ -3,14 +3,19 @@
 One search box over the Red Hat sites. Paste an error, a log line or a traceback, and rhfind searches every site
 at the same time and puts the answers side by side.
 
+*rhfind is an independent project. It is not an official Red Hat product and is not supported by Red Hat.*
+
 ![rhfind results for a pasted error](docs/images/results-light.png)
 
-*The screenshots on this page show made-up example data.*
+*The search screenshots on this page show made-up example data. The Release and Repositories pages show Red Hat's
+public facts about Satellite.*
 
-It searches knowledge articles and solutions, product documentation, errata, CVEs, packages, Jira, Bugzilla,
+It searches knowledge articles and solutions, product documentation, errata, CVEs, Jira, Bugzilla,
 Confluence and the upstream projects behind Satellite (Foreman, Katello, Pulp, Candlepin) with their source code, and
-asks the Customer Portal for its own suggestions. It also gives you a link that runs the same search over your cases
-in Lightning.
+asks the Customer Portal for its own suggestions. With your own sign-in it can search support cases too, when you ask.
+
+Two more tabs answer the questions around a search: **Release** puts what Red Hat publishes about one product version
+on one page, and **Repositories** shows which repositories a version needs and what is in them.
 
 - **One file, nothing to install.** Python 3.8 or newer, standard library only.
 - **Runs on your own machine.** It listens on 127.0.0.1 only.
@@ -43,11 +48,11 @@ runs in the background, and **Quit** on the page stops it.
 ## Keys
 
 No key is required. Each one is optional and only adds what your own sign-in can see. Enter them on the **Keys**
-tab.
+page, in the settings menu (the gear).
 
 | Key | Sites it is used for | Without it | Where you create it |
 |---|---|---|---|
-| Red Hat offline token | knowledge articles, Red Hat's suggestions, documentation, errata, CVEs | public results | https://access.redhat.com/management/api |
+| Red Hat offline token | knowledge articles, Red Hat's suggestions, documentation, errata, CVEs, support cases, and the packages and errata of a repository | public results; no cases, no repository contents | https://access.redhat.com/management/api |
 | Red Hat search key | the public Customer Portal search: knowledge articles, Red Hat's suggestions, documentation, errata, packages | not sent. It is not needed while your offline token works | Red Hat gives these keys to registered applications |
 | Atlassian e-mail address and API token (both) | Jira, Confluence | Jira: public issues. Confluence: nothing | https://id.atlassian.com/manage-profile/security/api-tokens |
 | Bugzilla API key | Bugzilla | public bugs | https://bugzilla.redhat.com, Preferences, API Keys |
@@ -61,7 +66,7 @@ tab.
 - A key that a site refuses is reported on that site's card, and the card falls back to public results.
 - Each person uses their own keys. Do not share a key or a keys file.
 
-![The Keys tab](docs/images/keys.png)
+![The Keys page](docs/images/keys.png)
 
 ## How it works
 
@@ -70,11 +75,11 @@ flowchart LR
     A[Your paste or words] --> B[Pick the line that carries the error]
     B --> C[Clean it: dates, host names, addresses and ids out]
     C --> D[Tuned: several forms of the line, merged. Plain: the line as written]
-    D --> E1[Customer Portal: articles, suggestions, docs, errata, CVEs, packages]
+    D --> E1[Customer Portal: articles, suggestions, docs, errata, CVEs]
     D --> E2[Jira and Confluence]
     D --> E3[Bugzilla]
     D --> E4[Upstream: Redmine and GitHub, issues and source code]
-    D --> E5[Lightning: a link only]
+    D --> E5[Support cases: only when you ask, signed in as you]
     E1 --> F[One page: every site's answers, status, your release]
     E2 --> F
     E3 --> F
@@ -106,7 +111,7 @@ flowchart LR
 
 ### Plain and tuned
 
-The **search:** link beside the theme link switches the mode, runs the search again, and is remembered by your
+The **search: tuned** switch beside the theme link changes the mode, runs the search again, and is remembered by your
 browser. Tuned is the default.
 
 | | Tuned | Plain |
@@ -149,9 +154,8 @@ own operators (`"a phrase"`, `-word`) and the **exact phrase** box work in both.
   fix version says when it was released, or its planned date when Jira gives one.
 - **copy** copies a result's title and address. **links** shows what a Jira issue links to.
 - CVEs are searched only for a CVE, an erratum, a short name or security words. *Search CVEs anyway* is one click.
-- **Packages** is searched when you type a single package name. It lists the package's builds by product, release
-  and RHEL base, the newest of each, with a link to the build's page in the Package Browser. *Search packages
-  anyway* is one click.
+- **Support cases** are searched only when you press *Search cases*, with your Red Hat offline token. You see the
+  cases your account may read. With a Lightning address set, a link runs the same search in Lightning.
 - **Upstream** shows the Foreman project's Redmine issues and, from GitHub, the issues and pull requests of Pulp,
   Candlepin, Foreman and Katello. Upstream version numbers are not Satellite versions.
 - **Source code** searches the Foreman and Katello projects on GitHub for the names your text quotes (an option, a
@@ -177,16 +181,44 @@ rhfind reads it from the paste when the paste names one. Then:
 After a search you can also narrow every site to one product. Jira and Bugzilla use their own product names: the
 table `PRODUCTS` in `rhfind.py` maps them (add a line for another product).
 
+## The Release tab
+
+![The Release tab for one product version](docs/images/release.png)
+
+Pick a product and a version (`sat 6.16`, `rhel 9.4`, `ocp 4.18`) and one page shows what Red Hat publishes about it.
+Which cards appear depends on the product:
+
+- **Support dates**: each phase and its end date, and the phase the version is in today.
+- **Releases**: every update of the version with its date and erratum, and the versions planned next.
+- **Packages**: the packages of the version and their builds, with a search box.
+- **Check a package list**: paste the output of `rpm -qa` to compare it with the version.
+- **Repositories**: the ones its install guide tells you to enable.
+- **What is inside** and **Runs on**: component versions and the RHEL releases it runs on.
+- **Documentation**: its guides, release notes and known issues, with a search over that version's guides.
+- **Critical fixes**: the security updates and CVEs of the last 90 days.
+
+Every card names its source and the day it was read. Add products to **My products** to see their new versions and
+support changes on the start page.
+
+## The Repositories tab
+
+![The Repositories tab for one product version](docs/images/repositories.png)
+
+- Pick a product and version to see the repositories it needs, the optional ones and those for its hosts.
+- Find a repository by a part of its name, a product or a version. Star the ones you use.
+- Look up a package by name: its builds, and the repositories that hold it.
+- Open a repository for its packages and newest errata. This part needs your Red Hat offline token.
+
 ## Saved, Recent, themes and layout
 
 - **Saved.** The star on a result keeps it in your own list, with a note and tags if you add them. After a search,
   a number on the Saved tab says how many saved items match it. The list is `~/.config/rhfind/saved.json`, readable
-  only by you. You can export it and import it on another machine.
-- **Recent.** Off unless you switch it on. Your browser then keeps your last 25 searches: only the cleaned text and
+  only by you. You can export it and import it on another machine. The same tab keeps commands you use often, to copy.
+- **Recent searches.** In the settings menu. Off unless you switch it on. Your browser then keeps your last 25 searches: only the cleaned text and
   the release, never your whole paste.
 - **Themes.** The theme link switches between light, dark and neon. Your browser remembers the choice.
-- **Wide.** On a large screen, **wide: on** shows more, narrower columns of cards.
-- **Arrange cards.** With **arrange cards: on**, each card can be moved with its arrows or by dragging its title
+- **Wide.** On a large screen, the **wide** switch shows more, narrower columns of cards.
+- **Arrange cards.** With the **arrange cards** switch on, each card can be moved with its arrows or by dragging its title
   bar, and folded to its title. Your browser keeps the order; **reset order** restores the standard one, and
   switching the option off shows the standard order without losing yours.
 
@@ -198,17 +230,21 @@ table `PRODUCTS` in `rhfind.py` maps them (add a line for another product).
 
 ## What it keeps and what it sends
 
-- Search text is not written to disk or printed. The only things kept are your keys and what you save yourself.
+- Search text is not written to disk or printed. What is kept is your keys, what you save
+  yourself, and copies of Red Hat's public release and repository facts.
 - Each site receives only the cleaned search text, the same as typing it into that site's search box.
-- Cases are never read. The Lightning link opens the search in Lightning itself, in your browser, with your own
-  sign-in.
+- A package list checked on the Release tab goes to Red Hat's package service as package names and versions. It is
+  not kept.
+- Support cases are searched only when you ask, with your own token, and nothing of them is kept.
 
 ## On a shared server
 
 `python3 rhfind.py --public` is for a copy that several people reach through another app. It shows public results
-only, has no Keys page, reads no keys file, and leaves out Confluence, Lightning and Source code. It still listens
+only, has no Keys page, reads no keys file, and leaves out Confluence, support cases and Source code. It still listens
 on 127.0.0.1 only; the other app passes requests on to it.
 
 A shared copy can search the Customer Portal signed in all the same: keep a Red Hat offline token in a file that only
 the server can read and name the file in `RHFIND_REDHAT_TOKEN_FILE`. `RHFIND_SEARCH_KEY_FILE` does the same for a
 search key. Everyone who reaches that copy then sees what that account may see.
+
+On a shared copy each person's saved list and commands are kept in their own browser, not on the server.
